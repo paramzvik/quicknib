@@ -170,6 +170,65 @@ body {
 #preview a { color: var(--accent); }
 #preview img { max-width: 100%; }
 
+/* GFM tables */
+#preview table {
+  border-collapse: collapse;
+  margin: 0.8em 0;
+  display: block;
+  max-width: 100%;
+  overflow-x: auto;
+}
+#preview th, #preview td {
+  border: 1px solid var(--border);
+  padding: 6px 12px;
+  text-align: left;
+}
+#preview th {
+  background: var(--bg-alt);
+  font-weight: 600;
+}
+#preview tr:nth-child(even) td {
+  background: rgba(128, 128, 128, 0.06);
+}
+
+/* task-list checkboxes */
+#preview ul.contains-task-list {
+  list-style: none;
+  padding-left: 0.6em;
+}
+#preview li.task-list-item {
+  list-style: none;
+}
+#preview li.task-list-item input[type='checkbox'] {
+  margin-right: 8px;
+  accent-color: var(--accent);
+}
+
+/* nested list spacing */
+#preview li > ul, #preview li > ol { margin: 0.2em 0; }
+
+/* highlight.js token colors — inline theme (CSP blocks external stylesheets),
+   tuned to read well on both light and dark preview backgrounds. */
+#preview .hljs { display: block; overflow-x: auto; }
+#preview .hljs-comment, #preview .hljs-quote { color: #7a7a7a; font-style: italic; }
+#preview .hljs-keyword, #preview .hljs-selector-tag, #preview .hljs-literal,
+#preview .hljs-section, #preview .hljs-name { color: #c678dd; }
+#preview .hljs-string, #preview .hljs-attr, #preview .hljs-template-tag,
+#preview .hljs-addition { color: #98c379; }
+#preview .hljs-number, #preview .hljs-bullet { color: #d19a66; }
+#preview .hljs-function .hljs-title, #preview .hljs-title, #preview .hljs-built_in { color: #61afef; }
+#preview .hljs-type, #preview .hljs-class .hljs-title { color: #e5c07b; }
+#preview .hljs-variable, #preview .hljs-template-variable, #preview .hljs-tag,
+#preview .hljs-attribute { color: #e06c75; }
+#preview .hljs-meta { color: #7a7a7a; }
+#preview .hljs-emphasis { font-style: italic; }
+#preview .hljs-strong { font-weight: bold; }
+:root[data-theme='light'] #preview .hljs-keyword,
+:root[data-theme='light'] #preview .hljs-section { color: #a626a4; }
+:root[data-theme='light'] #preview .hljs-string { color: #50a14f; }
+:root[data-theme='light'] #preview .hljs-title,
+:root[data-theme='light'] #preview .hljs-built_in { color: #4078f2; }
+
 /* ---- print: show only the document, drop app chrome ---- */
 @media print {
   #tab-bar, #status-bar, .cm-gutters, .cm-panels { display: none !important; }

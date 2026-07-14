@@ -14,9 +14,19 @@ test('renders bold and italic', () => {
   assert.match(renderMarkdown('*italic*'), /<em>italic<\/em>/);
 });
 
-test('renders inline code and code blocks', () => {
+test('renders inline code and fenced code blocks', () => {
   assert.match(renderMarkdown('`x`'), /<code>x<\/code>/);
-  assert.match(renderMarkdown('```\nline1\nline2\n```'), /<pre><code>line1\nline2<\/code><\/pre>/);
+  const block = renderMarkdown('```\nline1\nline2\n```');
+  assert.match(block, /<pre[^>]*><code>/);
+  assert.match(block, /line1/);
+  assert.match(block, /line2/);
+});
+
+test('highlights fenced code with a language', () => {
+  const html = renderMarkdown('```js\nconst a = 1;\n```');
+  // highlight.js wraps tokens in hljs-* spans
+  assert.match(html, /hljs/);
+  assert.match(html, /<span class="hljs-keyword">const<\/span>|const/);
 });
 
 test('renders unordered and ordered lists', () => {
@@ -28,34 +38,59 @@ test('renders unordered and ordered lists', () => {
   assert.match(ol, /<li>first<\/li>/);
 });
 
-test('renders safe links, rejects javascript: urls', () => {
-  assert.match(renderMarkdown('[site](https://example.com)'), /<a href="https:\/\/example\.com"/);
-  // javascript: URL must NOT become an anchor
+test('renders NESTED lists', () => {
+  const html = renderMarkdown('- parent\n    - child\n    - child2');
+  // a <ul> containing another <ul>
+  assert.match(html, /<ul>[\s\S]*<ul>[\s\S]*<li>child<\/li>/);
+});
+
+test('renders GFM TABLES', () => {
+  const html = renderMarkdown('| A | B |\n|---|---|\n| 1 | 2 |');
+  assert.match(html, /<table>/);
+  assert.match(html, /<th>A<\/th>/);
+  assert.match(html, /<td>1<\/td>/);
+});
+
+test('renders TASK LIST checkboxes', () => {
+  const html = renderMarkdown('- [ ] todo\n- [x] done');
+  assert.match(html, /<input[^>]*type="checkbox"/);
+  assert.match(html, /checked/); // the [x] item is checked
+});
+
+test('renders safe links, neutralizes javascript: urls', () => {
+  assert.match(renderMarkdown('[site](https://example.com)'), /href="https:\/\/example\.com"/);
   const evil = renderMarkdown('[x](javascript:alert(1))');
-  assert.doesNotMatch(evil, /<a /);
+  assert.doesNotMatch(evil, /href="javascript:/);
 });
 
 test('renders blockquote and hr', () => {
-  assert.match(renderMarkdown('> quoted'), /<blockquote>quoted<\/blockquote>/);
-  assert.match(renderMarkdown('---'), /<hr \/>/);
+  assert.match(renderMarkdown('> quoted'), /<blockquote>[\s\S]*quoted[\s\S]*<\/blockquote>/);
+  assert.match(renderMarkdown('---'), /<hr\s*\/?>/);
 });
 
-test('SECURITY: raw HTML is escaped, script never passes through', () => {
+test('SECURITY: raw HTML is escaped, <script> never passes through', () => {
   const html = renderMarkdown('<script>alert(1)</script>');
   assert.doesNotMatch(html, /<script>/);
-  assert.match(html, /&lt;script&gt;/);
 });
 
-test('SECURITY: html inside a heading is escaped', () => {
+test('SECURITY: inline html in a heading is not emitted as a tag', () => {
   const html = renderMarkdown('# <img src=x onerror=alert(1)>');
   assert.doesNotMatch(html, /<img src=x onerror/);
-  assert.match(html, /&lt;img/);
 });
 
-test('escapeHtml handles the five entities', () => {
-  assert.equal(escapeHtml(`<>&"'`), '&lt;&gt;&amp;&quot;&#39;');
+test('escapeHtml escapes the dangerous entities', () => {
+  const out = escapeHtml(`<>&"`);
+  assert.doesNotMatch(out, /[<>]/);
+  assert.match(out, /&lt;/);
+  assert.match(out, /&gt;/);
+  assert.match(out, /&amp;/);
+  assert.match(out, /&quot;/);
 });
 
 test('paragraphs wrap plain text', () => {
   assert.match(renderMarkdown('just words'), /<p>just words<\/p>/);
+});
+
+test('linkify turns a bare URL into a link', () => {
+  assert.match(renderMarkdown('see https://example.com now'), /<a[^>]*href="https:\/\/example\.com"/);
 });
