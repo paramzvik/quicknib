@@ -62,12 +62,16 @@ const store = new TabStore(renderTabs);
 // Track which tab the editor currently displays, to avoid clobbering edits.
 let displayedTabId = null;
 
+// The tab id currently being dragged for reorder (null when not dragging).
+let draggingTabId = null;
+
 function renderTabs(tabs, activeId) {
   tabBar.innerHTML = '';
   for (const tab of tabs) {
     const el = document.createElement('div');
     el.className = 'tab' + (tab.id === activeId ? ' active' : '');
     el.dataset.id = tab.id;
+    el.draggable = true;
 
     const label = document.createElement('span');
     label.className = 'tab-label';
@@ -86,6 +90,36 @@ function renderTabs(tabs, activeId) {
     el.appendChild(close);
 
     el.addEventListener('click', () => switchTo(tab.id));
+
+    // ---- drag to reorder ----
+    el.addEventListener('dragstart', (e) => {
+      draggingTabId = tab.id;
+      el.classList.add('dragging');
+      e.dataTransfer.effectAllowed = 'move';
+      // Some platforms require data to be set for the drag to start.
+      try { e.dataTransfer.setData('text/plain', String(tab.id)); } catch { /* ignore */ }
+    });
+    el.addEventListener('dragend', () => {
+      draggingTabId = null;
+      el.classList.remove('dragging');
+      document.querySelectorAll('.tab.drop-target').forEach((t) => t.classList.remove('drop-target'));
+    });
+    el.addEventListener('dragover', (e) => {
+      if (draggingTabId == null || draggingTabId === tab.id) return;
+      e.preventDefault();
+      e.dataTransfer.dropEffect = 'move';
+      el.classList.add('drop-target');
+    });
+    el.addEventListener('dragleave', () => el.classList.remove('drop-target'));
+    el.addEventListener('drop', (e) => {
+      e.preventDefault();
+      el.classList.remove('drop-target');
+      if (draggingTabId == null || draggingTabId === tab.id) return;
+      const targetIdx = store.tabs.findIndex((t) => t.id === tab.id);
+      store.moveTab(draggingTabId, targetIdx);
+      draggingTabId = null;
+    });
+
     tabBar.appendChild(el);
   }
 
@@ -326,6 +360,14 @@ function reopenClosedTab() {
   store.reopenClosed();
 }
 
+// Move the active tab one slot left (-1) or right (+1) in the tab bar.
+function moveActiveTab(delta) {
+  const tab = store.active;
+  if (!tab) return;
+  const idx = store.tabs.findIndex((t) => t.id === tab.id);
+  store.moveTab(tab.id, idx + delta);
+}
+
 function revealInFinder() {
   const tab = store.active;
   if (tab && tab.path) window.api.revealInFinder(tab.path);
@@ -335,6 +377,79 @@ async function exportPdf() {
   const tab = store.active;
   await window.api.exportPdf({ defaultName: tab ? tab.name.replace(/\.[^.]+$/, '') : 'document' });
 }
+
+// ---- settings panel ----
+const settingsOverlay = document.getElementById('settings-overlay');
+const setTheme = document.getElementById('set-theme');
+const setFont = document.getElementById('set-font');
+const setFontVal = document.getElementById('set-font-val');
+const setIndentTypeEl = document.getElementById('set-indent-type');
+const setIndentWidthEl = document.getElementById('set-indent-width');
+const setWrap = document.getElementById('set-wrap');
+const setTrim = document.getElementById('set-trim');
+
+// Reflect current prefs into the settings controls.
+function syncSettingsUI() {
+  setTheme.value = prefs.dark ? 'dark' : 'light';
+  setFont.value = String(prefs.fontSize);
+  setFontVal.textContent = `${prefs.fontSize}px`;
+  setIndentTypeEl.value = prefs.indent.type;
+  setIndentWidthEl.value = String(prefs.indent.width);
+  setWrap.checked = !!prefs.wordWrap;
+  setTrim.checked = !!prefs.trimOnSave;
+}
+
+function openSettings() {
+  syncSettingsUI();
+  settingsOverlay.classList.remove('hidden');
+}
+function closeSettings() {
+  settingsOverlay.classList.add('hidden');
+  editor.focus();
+}
+
+// Each control drives the SAME pref-mutating helpers the menu items use, so there's
+// one source of truth for applying a preference (DRY).
+setTheme.addEventListener('change', () => {
+  const wantDark = setTheme.value === 'dark';
+  if (wantDark !== prefs.dark) toggleTheme();
+});
+setFont.addEventListener('input', () => {
+  const px = Math.min(FONT_MAX, Math.max(FONT_MIN, parseInt(setFont.value, 10) || 14));
+  prefs.fontSize = px;
+  editor.setFontSize(px);
+  savePrefs(prefs);
+  setFontVal.textContent = `${px}px`;
+});
+setIndentTypeEl.addEventListener('change', () => setIndentType(setIndentTypeEl.value));
+setIndentWidthEl.addEventListener('change', () => setIndentWidth(parseInt(setIndentWidthEl.value, 10)));
+setWrap.addEventListener('change', () => {
+  if (setWrap.checked !== prefs.wordWrap) toggleWordWrap();
+});
+setTrim.addEventListener('change', () => {
+  prefs.trimOnSave = setTrim.checked;
+  savePrefs(prefs);
+});
+
+document.getElementById('settings-close').addEventListener('click', closeSettings);
+settingsOverlay.addEventListener('click', (e) => {
+  if (e.target === settingsOverlay) closeSettings(); // click backdrop to dismiss
+});
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && !settingsOverlay.classList.contains('hidden')) closeSettings();
+});
+
+// Ctrl+Tab / Ctrl+Shift+Tab rotate tabs from the menu accelerators. Additionally,
+// honor a bare Shift+Tab as tab-rotate WHEN the editor does not have focus — inside
+// the editor, Shift+Tab must stay as outdent (a code-editing essential), so we only
+// hijack it when focus is elsewhere (e.g. the tab bar or chrome).
+document.addEventListener('keydown', (e) => {
+  if (e.key !== 'Tab' || !e.shiftKey || e.metaKey || e.ctrlKey || e.altKey) return;
+  const inEditor = document.activeElement && document.activeElement.closest && document.activeElement.closest('.cm-editor');
+  if (inEditor) return; // let CodeMirror outdent
+  e.preventDefault();
+  store.activateRelative(1);
+});
 
 // ---- menu wiring (from main via preload) ----
 window.api.onMenu((action) => {
@@ -361,14 +476,14 @@ window.api.onMenu((action) => {
     case 'toggle-theme': toggleTheme(); break;
     case 'toggle-word-wrap': toggleWordWrap(); break;
     case 'toggle-preview': togglePreview(); break;
-    case 'indent-tabs': setIndentType('tabs'); break;
-    case 'indent-spaces': setIndentType('spaces'); break;
-    case 'indent-width-2': setIndentWidth(2); break;
-    case 'indent-width-4': setIndentWidth(4); break;
-    case 'indent-width-8': setIndentWidth(8); break;
     case 'zoom-in': zoom(1); break;
     case 'zoom-out': zoom(-1); break;
     case 'zoom-reset': zoomReset(); break;
+    case 'next-tab': store.activateRelative(1); break;
+    case 'prev-tab': store.activateRelative(-1); break;
+    case 'move-tab-left': moveActiveTab(-1); break;
+    case 'move-tab-right': moveActiveTab(1); break;
+    case 'open-settings': openSettings(); break;
     case 'before-quit': handleBeforeQuit(); break;
     default: break;
   }

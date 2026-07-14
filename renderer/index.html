@@ -18,6 +18,55 @@
     <span id="status-lang"></span>
     <span id="status-chars"></span>
   </div>
+
+  <div id="settings-overlay" class="hidden">
+    <div id="settings-panel" role="dialog" aria-label="Settings">
+      <div class="settings-header">
+        <h2>Settings</h2>
+        <button id="settings-close" title="Close" aria-label="Close">×</button>
+      </div>
+      <div class="settings-body">
+        <div class="settings-row">
+          <label for="set-theme">Theme</label>
+          <select id="set-theme">
+            <option value="dark">Dark</option>
+            <option value="light">Light</option>
+          </select>
+        </div>
+        <div class="settings-row">
+          <label for="set-font">Font size</label>
+          <div class="settings-inline">
+            <input id="set-font" type="range" min="8" max="40" step="1" />
+            <span id="set-font-val" class="settings-val"></span>
+          </div>
+        </div>
+        <div class="settings-row">
+          <label for="set-indent-type">Indentation</label>
+          <select id="set-indent-type">
+            <option value="spaces">Spaces</option>
+            <option value="tabs">Tabs</option>
+          </select>
+        </div>
+        <div class="settings-row">
+          <label for="set-indent-width">Indent width</label>
+          <select id="set-indent-width">
+            <option value="2">2</option>
+            <option value="4">4</option>
+            <option value="8">8</option>
+          </select>
+        </div>
+        <div class="settings-row">
+          <label for="set-wrap">Word wrap</label>
+          <input id="set-wrap" type="checkbox" />
+        </div>
+        <div class="settings-row">
+          <label for="set-trim">Trim trailing whitespace on save</label>
+          <input id="set-trim" type="checkbox" />
+        </div>
+      </div>
+    </div>
+  </div>
+
   <script src="bundle.js"></script>
 </body>
 </html>

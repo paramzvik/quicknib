@@ -152,6 +152,8 @@ function buildMenu() {
           submenu: [
             { role: 'about' },
             { type: 'separator' },
+            { label: 'Settings…', accelerator: 'CmdOrCtrl+,', click: () => sendMenu('open-settings') },
+            { type: 'separator' },
             { role: 'hide' },
             { role: 'hideOthers' },
             { role: 'unhide' },
@@ -231,18 +233,6 @@ function buildMenu() {
         { label: 'Toggle Word Wrap', accelerator: 'CmdOrCtrl+Alt+W', click: () => sendMenu('toggle-word-wrap') },
         { label: 'Toggle Markdown Preview', accelerator: 'CmdOrCtrl+Shift+M', click: () => sendMenu('toggle-preview') },
         { type: 'separator' },
-        {
-          label: 'Indentation',
-          submenu: [
-            { label: 'Use Tabs', click: () => sendMenu('indent-tabs') },
-            { label: 'Use Spaces', click: () => sendMenu('indent-spaces') },
-            { type: 'separator' },
-            { label: 'Width: 2', click: () => sendMenu('indent-width-2') },
-            { label: 'Width: 4', click: () => sendMenu('indent-width-4') },
-            { label: 'Width: 8', click: () => sendMenu('indent-width-8') },
-          ],
-        },
-        { type: 'separator' },
         { label: 'Zoom In', accelerator: 'CmdOrCtrl+Plus', click: () => sendMenu('zoom-in') },
         { label: 'Zoom Out', accelerator: 'CmdOrCtrl+-', click: () => sendMenu('zoom-out') },
         { label: 'Reset Zoom', accelerator: 'CmdOrCtrl+0', click: () => sendMenu('zoom-reset') },
@@ -254,8 +244,19 @@ function buildMenu() {
       ],
     },
     {
+      label: 'Window',
       role: 'window',
-      submenu: [{ role: 'minimize' }, { role: 'zoom' }, { role: 'front' }],
+      submenu: [
+        { label: 'Next Tab', accelerator: 'Control+Tab', click: () => sendMenu('next-tab') },
+        { label: 'Previous Tab', accelerator: 'Control+Shift+Tab', click: () => sendMenu('prev-tab') },
+        { type: 'separator' },
+        { label: 'Move Tab Left', accelerator: 'CmdOrCtrl+Shift+[', click: () => sendMenu('move-tab-left') },
+        { label: 'Move Tab Right', accelerator: 'CmdOrCtrl+Shift+]', click: () => sendMenu('move-tab-right') },
+        { type: 'separator' },
+        { role: 'minimize' },
+        { role: 'zoom' },
+        { role: 'front' },
+      ],
     },
   ];
 

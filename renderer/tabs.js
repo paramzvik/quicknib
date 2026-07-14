@@ -77,6 +77,27 @@ class TabStore {
     }
   }
 
+  // Rotate the active tab by delta (+1 next, -1 previous), wrapping around.
+  activateRelative(delta) {
+    if (this.tabs.length === 0) return;
+    const cur = this.tabs.findIndex((t) => t.id === this.activeId);
+    const from = cur === -1 ? 0 : cur;
+    const next = (from + delta + this.tabs.length) % this.tabs.length;
+    this.activeId = this.tabs[next].id;
+    this._render();
+  }
+
+  // Move a tab to a new index (drag-to-reorder). Clamps toIndex into range.
+  moveTab(id, toIndex) {
+    const from = this.tabs.findIndex((t) => t.id === id);
+    if (from === -1) return;
+    let to = Math.max(0, Math.min(toIndex, this.tabs.length - 1));
+    if (from === to) return;
+    const [moved] = this.tabs.splice(from, 1);
+    this.tabs.splice(to, 0, moved);
+    this._render();
+  }
+
   // Remove a tab; pick a sensible neighbor as the new active tab.
   close(id) {
     const idx = this.tabs.findIndex((t) => t.id === id);
