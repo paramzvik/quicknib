@@ -1,0 +1,145 @@
+:root {
+  --bg: #1e1e1e;
+  --bg-alt: #252526;
+  --bg-tab: #2d2d2d;
+  --bg-tab-active: #1e1e1e;
+  --fg: #cccccc;
+  --fg-dim: #858585;
+  --border: #3c3c3c;
+  --accent: #0a84ff;
+}
+
+:root[data-theme='light'] {
+  --bg: #ffffff;
+  --bg-alt: #f3f3f3;
+  --bg-tab: #ececec;
+  --bg-tab-active: #ffffff;
+  --fg: #1f1f1f;
+  --fg-dim: #6a6a6a;
+  --border: #d4d4d4;
+  --accent: #0a84ff;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html, body {
+  margin: 0;
+  padding: 0;
+  height: 100%;
+  overflow: hidden;
+  font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+  background: var(--bg);
+  color: var(--fg);
+}
+
+body {
+  display: flex;
+  flex-direction: column;
+  height: 100vh;
+}
+
+/* ---- tab bar ---- */
+#tab-bar {
+  display: flex;
+  flex-shrink: 0;
+  height: 36px;
+  background: var(--bg-alt);
+  border-bottom: 1px solid var(--border);
+  overflow-x: auto;
+  overflow-y: hidden;
+  /* Leave room for macOS traffic-light buttons in frameless-ish layouts. */
+  padding-left: 4px;
+  -webkit-app-region: drag;
+}
+
+#tab-bar::-webkit-scrollbar {
+  height: 0;
+}
+
+.tab {
+  -webkit-app-region: no-drag;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0 10px 0 14px;
+  height: 100%;
+  min-width: 100px;
+  max-width: 220px;
+  background: var(--bg-tab);
+  border-right: 1px solid var(--border);
+  cursor: pointer;
+  font-size: 13px;
+  color: var(--fg-dim);
+  user-select: none;
+  white-space: nowrap;
+}
+
+.tab.active {
+  background: var(--bg-tab-active);
+  color: var(--fg);
+}
+
+.tab-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  flex: 1;
+}
+
+.tab-close {
+  flex-shrink: 0;
+  width: 18px;
+  height: 18px;
+  line-height: 16px;
+  text-align: center;
+  border-radius: 4px;
+  font-size: 15px;
+  color: var(--fg-dim);
+}
+
+.tab-close:hover {
+  background: rgba(128, 128, 128, 0.3);
+  color: var(--fg);
+}
+
+/* ---- editor ---- */
+#editor {
+  flex: 1;
+  overflow: hidden;
+  min-height: 0;
+}
+
+.cm-editor {
+  height: 100%;
+}
+
+.cm-editor.cm-focused {
+  outline: none;
+}
+
+.cm-scroller {
+  overflow: auto;
+}
+
+/* ---- status bar ---- */
+#status-bar {
+  flex-shrink: 0;
+  height: 24px;
+  display: flex;
+  align-items: center;
+  gap: 20px;
+  padding: 0 14px;
+  background: var(--accent);
+  color: #ffffff;
+  font-size: 12px;
+  user-select: none;
+}
+
+#status-bar span {
+  white-space: nowrap;
+}
+
+#status-lang {
+  margin-left: auto;
+}
