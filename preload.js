@@ -15,6 +15,8 @@ contextBridge.exposeInMainWorld('api', {
   saveFileAs: (payload) => ipcRenderer.invoke('save-file-as', payload),
   confirmUnsaved: (payload) => ipcRenderer.invoke('confirm-unsaved', payload),
   saveSession: (session) => ipcRenderer.send('save-session', session),
+  // Awaitable session save used on the quit path so the write completes before exit.
+  saveSessionSync: (session) => ipcRenderer.invoke('save-session-sync', session),
   revealInFinder: (filePath) => ipcRenderer.send('reveal-in-finder', filePath),
   openPath: (filePath) => ipcRenderer.send('open-path', filePath),
   // Electron 32+ removed File.path; webUtils.getPathForFile is the supported way

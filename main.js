@@ -7,6 +7,11 @@ const path = require('path');
 
 let mainWindow = null;
 
+// True once the user has asked to quit the whole app (Cmd+Q, menu Quit, dock Quit).
+// Distinguishes "quit the app" from "close this window" so the close handler knows
+// whether to let the process terminate after the renderer clears dirty tabs.
+let isQuitting = false;
+
 // ponytail: 50MB read cap. Notepad, not an IDE — bigger files aren't the job.
 const MAX_FILE_BYTES = 50 * 1024 * 1024;
 
@@ -100,12 +105,15 @@ function createWindow() {
 
   mainWindow.loadFile(path.join(__dirname, 'renderer', 'index.html'));
 
-  // Intercept window close so the renderer can prompt for unsaved changes.
+  // Intercept window close so the renderer can prompt for unsaved changes and
+  // persist its session BEFORE the window goes away.
   mainWindow.on('close', (e) => {
     // Persist final bounds synchronously before we might tear down.
     if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.isFullScreen() && !mainWindow.isMinimized()) {
       writeJson('window-state.json', mainWindow.getBounds());
     }
+    // __forceClose is set once the renderer has finished handling dirty tabs and
+    // saving the session; only then do we allow the window to actually close.
     if (mainWindow && !mainWindow.__forceClose) {
       e.preventDefault();
       mainWindow.webContents.send('menu', 'before-quit');
@@ -326,6 +334,14 @@ ipcMain.on('save-session', (_evt, session) => {
   writeJson('session.json', session || []);
 });
 
+// Awaitable variant: the renderer awaits this on the quit path so the file is
+// written to disk before the app process terminates (fire-and-forget send() can
+// be lost if the process exits first).
+ipcMain.handle('save-session-sync', (_evt, session) => {
+  writeJson('session.json', session || []);
+  return true;
+});
+
 // Reveal a file in Finder.
 ipcMain.on('reveal-in-finder', (_evt, filePath) => {
   if (filePath) shell.showItemInFolder(filePath);
@@ -360,14 +376,16 @@ ipcMain.handle('export-pdf', async (_evt, { defaultName }) => {
   }
 });
 
-// Renderer signals it's safe to actually close the window (after handling dirty tabs).
+// Renderer signals it's safe to actually quit (dirty tabs handled, session saved).
+// We mark the window force-closable and call app.quit() so the PROCESS terminates —
+// on macOS closing the window alone does not quit the app (window-all-closed is a
+// no-op there), which is the bug this fixes.
 ipcMain.on('do-quit', () => {
-  if (mainWindow) {
+  isQuitting = true;
+  if (mainWindow && !mainWindow.isDestroyed()) {
     mainWindow.__forceClose = true;
-    mainWindow.close();
-  } else {
-    app.quit();
   }
+  app.quit();
 });
 
 // Open a file that was double-clicked in Finder (macOS).
@@ -401,6 +419,17 @@ app.whenReady().then(() => {
   });
 });
 
+// Any app-level quit request (Cmd+Q, menu Quit, dock → Quit) sets the intent flag.
+// The window's close handler still vetoes ONCE so the renderer can handle dirty tabs
+// and persist the session; the renderer then calls do-quit, which re-runs app.quit()
+// with __forceClose set, and this time the close is allowed through.
+app.on('before-quit', () => {
+  isQuitting = true;
+});
+
 app.on('window-all-closed', () => {
-  if (process.platform !== 'darwin') app.quit();
+  // If the user actually asked to quit, honor it on every platform. On macOS, apps
+  // normally stay alive when their window closes — but here closing the window IS the
+  // quit gesture (single-window notepad), so quit when that was the intent.
+  if (process.platform !== 'darwin' || isQuitting) app.quit();
 });

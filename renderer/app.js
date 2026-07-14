@@ -219,15 +219,16 @@ async function closeTab(id) {
   return true;
 }
 
-// Quit flow: close every dirty tab (prompting), then tell main to close.
+// Quit flow: close every dirty tab (prompting), then tell main to quit.
 async function handleBeforeQuit() {
-  // Persist the session first so a clean quit restores exactly this state.
-  saveSessionNow();
   const dirty = store.dirtyTabs();
   for (const tab of dirty) {
     const ok = await closeTab(tab.id);
     if (!ok) return; // user cancelled → stay open
   }
+  // Persist the session AFTER dirty tabs are resolved, and AWAIT it so the file is
+  // on disk before we ask main to terminate — otherwise the write can be lost.
+  await window.api.saveSessionSync(store.serialize());
   window.api.quit();
 }
 
