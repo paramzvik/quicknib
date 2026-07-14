@@ -44,6 +44,18 @@ Built with Electron + CodeMirror 6.
 | Zoom text | **⌘+** / **⌘−** / **⌘0** to reset |
 | Multi-cursor | **⌥-click** to add cursors; **⌥-drag** for column selection |
 | Auto-close brackets | automatic when typing `(`, `[`, `{`, quotes |
+| Toggle comment | **⌘/** |
+| Duplicate line | **⇧⌥↓** / **⇧⌥↑** |
+| Move line up/down | **⌥↑** / **⌥↓** |
+| Insert date & time | **F5** |
+| Reopen closed tab | **⌘⇧N** |
+| Trim trailing whitespace | Edit → Trim Trailing Whitespace |
+| Convert line endings | Edit → Line Endings → LF / CRLF |
+| Print | **⌘P** (prints the document only, not app chrome) |
+| Export to PDF | File → Export to PDF… |
+| Reveal in Finder | File → Reveal in Finder |
+| Open by drag-and-drop | drop a file onto the window |
+| Full document stats | status bar shows lines · words · chars |
 
 **Syntax highlighting** is automatic by extension: `.js .ts .jsx .tsx .py .json .html .css
 .md .xml .yaml/.yml .sql .java .c/.cpp .rs .go .php .sh` and more. Unknown extensions open
