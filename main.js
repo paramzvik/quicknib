@@ -1,7 +1,8 @@
 'use strict';
 
-const { app, BrowserWindow, Menu, dialog, ipcMain, shell } = require('electron');
+const { app, BrowserWindow, Menu, dialog, ipcMain, shell, screen } = require('electron');
 const fs = require('fs').promises;
+const fsSync = require('fs');
 const path = require('path');
 
 let mainWindow = null;
@@ -9,12 +10,82 @@ let mainWindow = null;
 // ponytail: 50MB read cap. Notepad, not an IDE — bigger files aren't the job.
 const MAX_FILE_BYTES = 50 * 1024 * 1024;
 
+// ---- small JSON persistence in userData -----------------------------------
+// One tiny helper for window-state.json, recent-files.json, session.json.
+function userDataFile(name) {
+  return path.join(app.getPath('userData'), name);
+}
+function readJson(name, fallback) {
+  try {
+    return JSON.parse(fsSync.readFileSync(userDataFile(name), 'utf8'));
+  } catch {
+    return fallback;
+  }
+}
+function writeJson(name, data) {
+  try {
+    fsSync.writeFileSync(userDataFile(name), JSON.stringify(data), 'utf8');
+  } catch {
+    /* non-fatal */
+  }
+}
+
+// Recent files list (most-recent first, capped).
+const RECENT_MAX = 10;
+let recentFiles = [];
+
+function addRecent(filePath) {
+  if (!filePath) return;
+  recentFiles = [filePath, ...recentFiles.filter((p) => p !== filePath)].slice(0, RECENT_MAX);
+  writeJson('recent-files.json', recentFiles);
+  buildMenu(); // rebuild so the Open Recent submenu reflects the change
+}
+
+function clearRecent() {
+  recentFiles = [];
+  writeJson('recent-files.json', recentFiles);
+  buildMenu();
+}
+
+// Return saved window bounds if they exist and are visible on some display.
+function savedBounds() {
+  const b = readJson('window-state.json', null);
+  if (!b || typeof b.width !== 'number' || typeof b.height !== 'number') return null;
+  // Reject bounds fully outside every display (e.g. a monitor was unplugged).
+  const displays = screen.getAllDisplays();
+  const onScreen = displays.some((d) => {
+    const wa = d.workArea;
+    return (
+      typeof b.x === 'number' &&
+      typeof b.y === 'number' &&
+      b.x < wa.x + wa.width &&
+      b.x + b.width > wa.x &&
+      b.y < wa.y + wa.height &&
+      b.y + b.height > wa.y
+    );
+  });
+  // If we have size but no valid position, keep size and let the OS place it.
+  if (!onScreen) return { width: b.width, height: b.height };
+  return b;
+}
+
+let saveBoundsTimer = null;
+function persistBounds() {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  if (mainWindow.isFullScreen() || mainWindow.isMinimized()) return;
+  const bounds = mainWindow.getBounds();
+  clearTimeout(saveBoundsTimer);
+  saveBoundsTimer = setTimeout(() => writeJson('window-state.json', bounds), 400);
+}
+
 function createWindow() {
+  const restored = savedBounds();
   mainWindow = new BrowserWindow({
     width: 1000,
     height: 700,
     minWidth: 500,
     minHeight: 350,
+    ...(restored || {}),
     title: 'Notepad',
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
@@ -24,10 +95,17 @@ function createWindow() {
     },
   });
 
+  mainWindow.on('resize', persistBounds);
+  mainWindow.on('move', persistBounds);
+
   mainWindow.loadFile(path.join(__dirname, 'renderer', 'index.html'));
 
   // Intercept window close so the renderer can prompt for unsaved changes.
   mainWindow.on('close', (e) => {
+    // Persist final bounds synchronously before we might tear down.
+    if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.isFullScreen() && !mainWindow.isMinimized()) {
+      writeJson('window-state.json', mainWindow.getBounds());
+    }
     if (mainWindow && !mainWindow.__forceClose) {
       e.preventDefault();
       mainWindow.webContents.send('menu', 'before-quit');
@@ -68,6 +146,21 @@ function buildMenu() {
       submenu: [
         { label: 'New Tab', accelerator: 'CmdOrCtrl+N', click: () => sendMenu('new') },
         { label: 'Open…', accelerator: 'CmdOrCtrl+O', click: () => openFileDialog() },
+        {
+          label: 'Open Recent',
+          submenu:
+            recentFiles.length === 0
+              ? [{ label: 'No Recent Files', enabled: false }]
+              : [
+                  ...recentFiles.map((p) => ({
+                    label: path.basename(p),
+                    sublabel: p,
+                    click: () => readAndSend(p),
+                  })),
+                  { type: 'separator' },
+                  { label: 'Clear Menu', click: () => clearRecent() },
+                ],
+        },
         { type: 'separator' },
         { label: 'Save', accelerator: 'CmdOrCtrl+S', click: () => sendMenu('save') },
         { label: 'Save As…', accelerator: 'CmdOrCtrl+Shift+S', click: () => sendMenu('save-as') },
@@ -88,12 +181,28 @@ function buildMenu() {
         { type: 'separator' },
         { label: 'Find', accelerator: 'CmdOrCtrl+F', click: () => sendMenu('find') },
         { label: 'Find and Replace', accelerator: 'CmdOrCtrl+Alt+F', click: () => sendMenu('replace') },
+        { type: 'separator' },
+        { label: 'Go to Line…', accelerator: 'CmdOrCtrl+G', click: () => sendMenu('goto-line') },
       ],
     },
     {
       label: 'View',
       submenu: [
         { label: 'Toggle Theme', accelerator: 'CmdOrCtrl+Shift+T', click: () => sendMenu('toggle-theme') },
+        { label: 'Toggle Word Wrap', accelerator: 'CmdOrCtrl+Alt+W', click: () => sendMenu('toggle-word-wrap') },
+        { label: 'Toggle Markdown Preview', accelerator: 'CmdOrCtrl+Shift+M', click: () => sendMenu('toggle-preview') },
+        { type: 'separator' },
+        {
+          label: 'Indentation',
+          submenu: [
+            { label: 'Use Tabs', click: () => sendMenu('indent-tabs') },
+            { label: 'Use Spaces', click: () => sendMenu('indent-spaces') },
+            { type: 'separator' },
+            { label: 'Width: 2', click: () => sendMenu('indent-width-2') },
+            { label: 'Width: 4', click: () => sendMenu('indent-width-4') },
+            { label: 'Width: 8', click: () => sendMenu('indent-width-8') },
+          ],
+        },
         { type: 'separator' },
         { label: 'Zoom In', accelerator: 'CmdOrCtrl+Plus', click: () => sendMenu('zoom-in') },
         { label: 'Zoom Out', accelerator: 'CmdOrCtrl+-', click: () => sendMenu('zoom-out') },
@@ -136,6 +245,7 @@ async function readAndSend(filePath) {
     }
     const content = await fs.readFile(filePath, 'utf8');
     if (mainWindow) mainWindow.webContents.send('file-opened', { path: filePath, content });
+    addRecent(filePath);
   } catch (err) {
     dialog.showErrorBox('Could not open file', `${filePath}\n\n${err.message}`);
   }
@@ -153,6 +263,7 @@ ipcMain.handle('save-file', async (_evt, { path: filePath, content }) => {
       target = chosen;
     }
     await fs.writeFile(target, content, 'utf8');
+    addRecent(target);
     return { path: target, canceled: false };
   } catch (err) {
     dialog.showErrorBox('Could not save file', err.message);
@@ -169,6 +280,7 @@ ipcMain.handle('save-file-as', async (_evt, { content, defaultPath }) => {
     });
     if (canceled || !chosen) return { path: null, canceled: true };
     await fs.writeFile(chosen, content, 'utf8');
+    addRecent(chosen);
     return { path: chosen, canceled: false };
   } catch (err) {
     dialog.showErrorBox('Could not save file', err.message);
@@ -187,6 +299,11 @@ ipcMain.handle('confirm-unsaved', async (_evt, { name }) => {
     detail: "Your changes will be lost if you don't save them.",
   });
   return response; // 0 Save, 1 Don't Save, 2 Cancel
+});
+
+// Session persistence: renderer sends its open-tab snapshot; we store it.
+ipcMain.on('save-session', (_evt, session) => {
+  writeJson('session.json', session || []);
 });
 
 // Renderer signals it's safe to actually close the window (after handling dirty tabs).
@@ -213,10 +330,15 @@ app.on('open-file', (event, filePath) => {
 // ---- App lifecycle -------------------------------------------------------
 
 app.whenReady().then(() => {
+  recentFiles = readJson('recent-files.json', []);
+  const session = readJson('session.json', []);
   buildMenu();
   createWindow();
 
   mainWindow.webContents.once('did-finish-load', () => {
+    // Restore a previous session if there is one; the renderer decides whether
+    // to open a blank tab based on this being empty or not.
+    mainWindow.webContents.send('restore-session', Array.isArray(session) ? session : []);
     for (const f of pendingOpenFiles.splice(0)) readAndSend(f);
   });
 

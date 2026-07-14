@@ -103,12 +103,72 @@ body {
   color: var(--fg);
 }
 
-/* ---- editor ---- */
+/* ---- editor + preview split ---- */
+#main {
+  flex: 1;
+  display: flex;
+  min-height: 0;
+  overflow: hidden;
+}
+
 #editor {
   flex: 1;
   overflow: hidden;
   min-height: 0;
+  min-width: 0;
 }
+
+#preview {
+  flex: 1;
+  min-width: 0;
+  overflow: auto;
+  padding: 20px 28px;
+  border-left: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--fg);
+  font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+  line-height: 1.6;
+}
+
+#preview.hidden {
+  display: none;
+}
+
+/* when preview is visible, editor takes half the width */
+#preview:not(.hidden) ~ #editor,
+#main:has(#preview:not(.hidden)) #editor {
+  flex: 0 0 50%;
+}
+
+#preview h1, #preview h2, #preview h3, #preview h4 { margin: 0.6em 0 0.3em; line-height: 1.25; }
+#preview h1 { font-size: 1.8em; border-bottom: 1px solid var(--border); padding-bottom: 0.2em; }
+#preview h2 { font-size: 1.4em; border-bottom: 1px solid var(--border); padding-bottom: 0.2em; }
+#preview p { margin: 0.6em 0; }
+#preview ul, #preview ol { margin: 0.6em 0; padding-left: 1.6em; }
+#preview li { margin: 0.2em 0; }
+#preview code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 0.9em;
+  background: var(--bg-alt);
+  padding: 0.1em 0.3em;
+  border-radius: 4px;
+}
+#preview pre {
+  background: var(--bg-alt);
+  padding: 12px 14px;
+  border-radius: 6px;
+  overflow-x: auto;
+}
+#preview pre code { background: none; padding: 0; }
+#preview blockquote {
+  margin: 0.6em 0;
+  padding-left: 1em;
+  border-left: 3px solid var(--accent);
+  color: var(--fg-dim);
+}
+#preview hr { border: none; border-top: 1px solid var(--border); margin: 1em 0; }
+#preview a { color: var(--accent); }
+#preview img { max-width: 100%; }
 
 .cm-editor {
   height: 100%;

@@ -3,14 +3,17 @@
 const { Editor } = require('./editor.js');
 const { TabStore } = require('./tabs.js');
 const { displayName } = require('./languages.js');
+const { renderMarkdown } = require('./markdown.js');
 
 // ---- persisted view prefs ----
 const PREFS_KEY = 'notepad.prefs';
+const DEFAULT_PREFS = { dark: true, fontSize: 14, wordWrap: false, indent: { type: 'spaces', width: 2 } };
 function loadPrefs() {
   try {
-    return { dark: true, fontSize: 14, ...JSON.parse(localStorage.getItem(PREFS_KEY) || '{}') };
+    const saved = JSON.parse(localStorage.getItem(PREFS_KEY) || '{}');
+    return { ...DEFAULT_PREFS, ...saved, indent: { ...DEFAULT_PREFS.indent, ...(saved.indent || {}) } };
   } catch {
-    return { dark: true, fontSize: 14 };
+    return { ...DEFAULT_PREFS };
   }
 }
 function savePrefs(p) {
@@ -24,18 +27,26 @@ const FONT_MAX = 40;
 // ---- DOM refs ----
 const tabBar = document.getElementById('tab-bar');
 const editorHost = document.getElementById('editor');
+const previewEl = document.getElementById('preview');
 const statusPos = document.getElementById('status-pos');
+const statusEol = document.getElementById('status-eol');
 const statusLang = document.getElementById('status-lang');
 const statusChars = document.getElementById('status-chars');
 
 document.documentElement.dataset.theme = prefs.dark ? 'dark' : 'light';
 
+// ---- markdown preview state ----
+let previewVisible = false;
+
 // ---- editor ----
 const editor = new Editor(editorHost, {
   dark: prefs.dark,
   fontSize: prefs.fontSize,
+  wordWrap: prefs.wordWrap,
+  indent: prefs.indent,
   onChange: (content) => {
     if (store.active) store.updateContent(store.active.id, content);
+    if (previewVisible) renderPreview();
   },
   onCursor: ({ line, col, chars }) => {
     statusPos.textContent = `Ln ${line}, Col ${col}`;
@@ -82,27 +93,63 @@ function renderTabs(tabs, activeId) {
     editor.setDocument(active.content, active.language);
     displayedTabId = active.id;
     editor.focus();
+    // A newly-focused tab that isn't markdown should hide the preview.
+    syncPreviewVisibility(active);
   }
   if (!active) {
     displayedTabId = null;
+    setPreviewVisible(false);
   }
+  if (active && previewVisible) renderPreview();
   updateStatus(active);
+  scheduleSessionSave();
 }
 
 function updateStatus(tab) {
   if (!tab) {
     statusLang.textContent = '';
+    statusEol.textContent = '';
     statusPos.textContent = '';
     statusChars.textContent = '';
     document.title = 'Notepad';
     return;
   }
   statusLang.textContent = displayName(tab.language);
+  statusEol.textContent = `UTF-8  ${tab.eol || 'LF'}`;
   document.title = (tab.dirty ? '● ' : '') + tab.name + ' — Notepad';
 }
 
 function switchTo(id) {
   store.activate(id);
+}
+
+// ---- markdown preview ----
+function renderPreview() {
+  const tab = store.active;
+  if (!tab) return;
+  previewEl.innerHTML = renderMarkdown(editor.getContent());
+}
+
+function setPreviewVisible(on) {
+  previewVisible = on;
+  previewEl.classList.toggle('hidden', !on);
+  if (on) renderPreview();
+}
+
+// Only markdown tabs can show the preview; hide it for anything else.
+function syncPreviewVisibility(tab) {
+  if (previewVisible && (!tab || tab.language !== 'markdown')) {
+    setPreviewVisible(false);
+  }
+}
+
+function togglePreview() {
+  const tab = store.active;
+  if (!tab || tab.language !== 'markdown') {
+    // Nudge: preview only applies to markdown. Do nothing loud.
+    return;
+  }
+  setPreviewVisible(!previewVisible);
 }
 
 // ---- file operations ----
@@ -132,6 +179,14 @@ async function saveActiveAs() {
   return false;
 }
 
+// Save a specific tab that already has a path (used by auto-save on blur).
+async function saveTabIfPathed(id) {
+  const tab = store.tabs.find((t) => t.id === id);
+  if (!tab || !tab.path || !tab.dirty) return;
+  const res = await window.api.saveFile({ path: tab.path, content: tab.content });
+  if (res && res.path) store.markSaved(tab.id, res.path);
+}
+
 // Close a tab, prompting to save if dirty. Returns true if it closed.
 async function closeTab(id) {
   const tab = store.tabs.find((t) => t.id === id);
@@ -152,7 +207,8 @@ async function closeTab(id) {
 
 // Quit flow: close every dirty tab (prompting), then tell main to close.
 async function handleBeforeQuit() {
-  // Iterate over a snapshot of dirty tabs; any Cancel aborts the whole quit.
+  // Persist the session first so a clean quit restores exactly this state.
+  saveSessionNow();
   const dirty = store.dirtyTabs();
   for (const tab of dirty) {
     const ok = await closeTab(tab.id);
@@ -161,7 +217,17 @@ async function handleBeforeQuit() {
   window.api.quit();
 }
 
-// ---- theme + zoom ----
+// ---- session persistence (debounced) ----
+let sessionTimer = null;
+function scheduleSessionSave() {
+  clearTimeout(sessionTimer);
+  sessionTimer = setTimeout(saveSessionNow, 500);
+}
+function saveSessionNow() {
+  window.api.saveSession(store.serialize());
+}
+
+// ---- theme + zoom + wrap + indent ----
 function toggleTheme() {
   prefs.dark = !prefs.dark;
   editor.setTheme(prefs.dark);
@@ -180,6 +246,22 @@ function zoomReset() {
   savePrefs(prefs);
 }
 
+function toggleWordWrap() {
+  prefs.wordWrap = editor.toggleWordWrap();
+  savePrefs(prefs);
+}
+
+function setIndentType(type) {
+  prefs.indent = { ...prefs.indent, type };
+  editor.setIndent(prefs.indent);
+  savePrefs(prefs);
+}
+function setIndentWidth(width) {
+  prefs.indent = { ...prefs.indent, width };
+  editor.setIndent(prefs.indent);
+  savePrefs(prefs);
+}
+
 // ---- menu wiring (from main via preload) ----
 window.api.onMenu((action) => {
   switch (action) {
@@ -189,7 +271,15 @@ window.api.onMenu((action) => {
     case 'close-tab': if (store.active) closeTab(store.active.id); break;
     case 'find': editor.openFind(); break;
     case 'replace': editor.openFind(); break; // CM search panel includes replace
+    case 'goto-line': editor.gotoLine(); break;
     case 'toggle-theme': toggleTheme(); break;
+    case 'toggle-word-wrap': toggleWordWrap(); break;
+    case 'toggle-preview': togglePreview(); break;
+    case 'indent-tabs': setIndentType('tabs'); break;
+    case 'indent-spaces': setIndentType('spaces'); break;
+    case 'indent-width-2': setIndentWidth(2); break;
+    case 'indent-width-4': setIndentWidth(4); break;
+    case 'indent-width-8': setIndentWidth(8); break;
     case 'zoom-in': zoom(1); break;
     case 'zoom-out': zoom(-1); break;
     case 'zoom-reset': zoomReset(); break;
@@ -202,6 +292,31 @@ window.api.onFileOpened(({ path, content }) => {
   store.openFile(path, content);
 });
 
-// ---- startup ----
-newTab(); // start with one blank Untitled tab
-editor.focus();
+// Restore a previous session on startup, if one was sent. Otherwise open a blank tab.
+let started = false;
+window.api.onRestoreSession((session) => {
+  if (started) return;
+  started = true;
+  const restored = store.restore(session);
+  if (!restored) {
+    newTab();
+  }
+  editor.focus();
+});
+
+// Auto-save pathed dirty tabs when the window loses focus (no silent Save-As).
+window.addEventListener('blur', () => {
+  for (const tab of store.dirtyTabs()) {
+    if (tab.path) saveTabIfPathed(tab.id);
+  }
+});
+
+// ---- startup fallback ----
+// If main never sends restore-session (e.g. run standalone), still show a tab.
+setTimeout(() => {
+  if (!started) {
+    started = true;
+    newTab();
+    editor.focus();
+  }
+}, 600);

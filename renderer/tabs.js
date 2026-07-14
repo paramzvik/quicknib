@@ -7,6 +7,11 @@ const { languageForPath } = require('./languages.js');
 
 let nextId = 1;
 
+// Detect line-ending style from content. CRLF if any \r\n present, else LF.
+function detectEol(content) {
+  return /\r\n/.test(content || '') ? 'CRLF' : 'LF';
+}
+
 class TabStore {
   constructor(onRender) {
     this.tabs = [];      // { id, path|null, name, content, language, dirty }
@@ -31,6 +36,7 @@ class TabStore {
       content: '',
       language: 'plaintext',
       dirty: false,
+      eol: 'LF',
     };
     this.tabs.push(tab);
     this.activeId = tab.id;
@@ -55,6 +61,7 @@ class TabStore {
       content,
       language: languageForPath(filePath),
       dirty: false,
+      eol: detectEol(content),
     };
     this.tabs.push(tab);
     this.activeId = tab.id;
@@ -98,12 +105,49 @@ class TabStore {
     tab.path = filePath;
     tab.name = basename(filePath);
     tab.language = languageForPath(filePath);
+    tab.eol = detectEol(tab.content);
     tab.dirty = false;
     this._render();
   }
 
   dirtyTabs() {
     return this.tabs.filter((t) => t.dirty);
+  }
+
+  // Serialize open tabs to plain data for session persistence.
+  serialize() {
+    return {
+      activeIndex: this.tabs.findIndex((t) => t.id === this.activeId),
+      tabs: this.tabs.map((t) => ({
+        path: t.path,
+        name: t.name,
+        content: t.content,
+        language: t.language,
+        eol: t.eol,
+        dirty: t.dirty,
+      })),
+    };
+  }
+
+  // Rebuild tabs from a serialized session. Returns true if any tab was restored.
+  restore(session) {
+    if (!session || !Array.isArray(session.tabs) || session.tabs.length === 0) return false;
+    this.tabs = session.tabs.map((t) => ({
+      id: nextId++,
+      path: t.path || null,
+      name: t.name || (t.path ? basename(t.path) : 'Untitled'),
+      content: t.content || '',
+      language: t.language || 'plaintext',
+      eol: t.eol || detectEol(t.content || ''),
+      dirty: !!t.dirty,
+    }));
+    const idx =
+      typeof session.activeIndex === 'number' && session.activeIndex >= 0 && session.activeIndex < this.tabs.length
+        ? session.activeIndex
+        : 0;
+    this.activeId = this.tabs[idx].id;
+    this._render();
+    return true;
   }
 }
 
@@ -112,5 +156,5 @@ function basename(p) {
 }
 
 if (typeof module !== 'undefined' && module.exports) {
-  module.exports = { TabStore, basename };
+  module.exports = { TabStore, basename, detectEol };
 }

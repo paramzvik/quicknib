@@ -4,10 +4,11 @@
 // compartments (language, theme, font size). Keeps all CM wiring in one place.
 
 const { EditorState, Compartment } = require('@codemirror/state');
-const { EditorView, keymap, lineNumbers, highlightActiveLine, highlightActiveLineGutter, drawSelection } = require('@codemirror/view');
+const { EditorView, keymap, lineNumbers, highlightActiveLine, highlightActiveLineGutter, drawSelection, rectangularSelection, crosshairCursor } = require('@codemirror/view');
 const { defaultKeymap, history, historyKeymap, indentWithTab } = require('@codemirror/commands');
-const { syntaxHighlighting, defaultHighlightStyle, indentOnInput, bracketMatching, foldGutter, foldKeymap } = require('@codemirror/language');
-const { searchKeymap, highlightSelectionMatches, openSearchPanel, search } = require('@codemirror/search');
+const { syntaxHighlighting, defaultHighlightStyle, indentOnInput, bracketMatching, foldGutter, foldKeymap, indentUnit } = require('@codemirror/language');
+const { searchKeymap, highlightSelectionMatches, openSearchPanel, search, gotoLine } = require('@codemirror/search');
+const { closeBrackets, closeBracketsKeymap } = require('@codemirror/autocomplete');
 const { oneDark } = require('@codemirror/theme-one-dark');
 
 // Language package loaders, keyed to match languages.js keys.
@@ -69,6 +70,14 @@ function languageExtension(langKey) {
 const languageConf = new Compartment();
 const themeConf = new Compartment();
 const fontConf = new Compartment();
+const wrapConf = new Compartment();
+const indentConf = new Compartment();
+
+// Build the indent extension for a given indent setting.
+function indentExtension({ type, width }) {
+  const unit = type === 'spaces' ? ' '.repeat(width) : '\t';
+  return indentUnit.of(unit);
+}
 
 function fontTheme(px) {
   return EditorView.theme({
@@ -88,11 +97,17 @@ function baseExtensions(onChange, onCursor) {
     drawSelection(),
     indentOnInput(),
     bracketMatching(),
+    closeBrackets(),
     highlightActiveLine(),
     highlightSelectionMatches(),
+    // Multi-cursor: Alt/Opt-click adds cursors; Opt-drag makes a column selection.
+    EditorState.allowMultipleSelections.of(true),
+    rectangularSelection(),
+    crosshairCursor(),
     syntaxHighlighting(defaultHighlightStyle, { fallback: true }),
     search({ top: true }),
     keymap.of([
+      ...closeBracketsKeymap,
       ...defaultKeymap,
       ...historyKeymap,
       ...searchKeymap,
@@ -115,11 +130,13 @@ function baseExtensions(onChange, onCursor) {
 }
 
 class Editor {
-  constructor(parent, { onChange, onCursor, dark, fontSize }) {
+  constructor(parent, { onChange, onCursor, dark, fontSize, wordWrap, indent }) {
     this.onChange = onChange;
     this.onCursor = onCursor;
     this.dark = dark;
     this.fontSize = fontSize;
+    this.wordWrap = !!wordWrap;
+    this.indent = indent || { type: 'spaces', width: 2 };
 
     const state = EditorState.create({
       doc: '',
@@ -128,6 +145,8 @@ class Editor {
         languageConf.of([]),
         themeConf.of(dark ? oneDark : []),
         fontConf.of(fontTheme(fontSize)),
+        wrapConf.of(this.wordWrap ? EditorView.lineWrapping : []),
+        indentConf.of(indentExtension(this.indent)),
       ],
     });
     this.view = new EditorView({ state, parent });
@@ -162,6 +181,25 @@ class Editor {
   setFontSize(px) {
     this.fontSize = px;
     this.view.dispatch({ effects: fontConf.reconfigure(fontTheme(px)) });
+  }
+
+  setWordWrap(on) {
+    this.wordWrap = !!on;
+    this.view.dispatch({ effects: wrapConf.reconfigure(this.wordWrap ? EditorView.lineWrapping : []) });
+  }
+
+  toggleWordWrap() {
+    this.setWordWrap(!this.wordWrap);
+    return this.wordWrap;
+  }
+
+  setIndent(indent) {
+    this.indent = indent;
+    this.view.dispatch({ effects: indentConf.reconfigure(indentExtension(indent)) });
+  }
+
+  gotoLine() {
+    gotoLine(this.view);
   }
 
   openFind() {
