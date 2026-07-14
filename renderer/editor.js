@@ -5,7 +5,7 @@
 
 const { EditorState, Compartment } = require('@codemirror/state');
 const { EditorView, keymap, lineNumbers, highlightActiveLine, highlightActiveLineGutter, drawSelection, rectangularSelection, crosshairCursor } = require('@codemirror/view');
-const { defaultKeymap, history, historyKeymap, indentWithTab } = require('@codemirror/commands');
+const { defaultKeymap, history, historyKeymap, indentWithTab, toggleComment, copyLineDown, copyLineUp, moveLineDown, moveLineUp } = require('@codemirror/commands');
 const { syntaxHighlighting, defaultHighlightStyle, indentOnInput, bracketMatching, foldGutter, foldKeymap, indentUnit } = require('@codemirror/language');
 const { searchKeymap, highlightSelectionMatches, openSearchPanel, search, gotoLine } = require('@codemirror/search');
 const { closeBrackets, closeBracketsKeymap } = require('@codemirror/autocomplete');
@@ -113,6 +113,12 @@ function baseExtensions(onChange, onCursor) {
       ...searchKeymap,
       ...foldKeymap,
       indentWithTab,
+      // Editor conveniences.
+      { key: 'Mod-/', run: toggleComment },
+      { key: 'Shift-Alt-ArrowDown', run: copyLineDown },
+      { key: 'Shift-Alt-ArrowUp', run: copyLineUp },
+      { key: 'Alt-ArrowDown', run: moveLineDown },
+      { key: 'Alt-ArrowUp', run: moveLineUp },
     ]),
     EditorView.updateListener.of((update) => {
       if (update.docChanged && onChange) onChange(update.state.doc.toString());
@@ -200,6 +206,31 @@ class Editor {
 
   gotoLine() {
     gotoLine(this.view);
+  }
+
+  toggleComment() {
+    toggleComment(this.view);
+    this.view.focus();
+  }
+
+  duplicateLine() {
+    copyLineDown(this.view);
+    this.view.focus();
+  }
+
+  moveLine(dir) {
+    (dir === 'up' ? moveLineUp : moveLineDown)(this.view);
+    this.view.focus();
+  }
+
+  // Insert text at the primary cursor (replacing any selection).
+  insertText(text) {
+    const { from, to } = this.view.state.selection.main;
+    this.view.dispatch({
+      changes: { from, to, insert: text },
+      selection: { anchor: from + text.length },
+    });
+    this.view.focus();
   }
 
   openFind() {

@@ -1,6 +1,6 @@
 'use strict';
 
-const { contextBridge, ipcRenderer } = require('electron');
+const { contextBridge, ipcRenderer, webUtils } = require('electron');
 
 // The single, explicit boundary between the sandboxed renderer and Node/main.
 // Renderer never touches fs or ipcRenderer directly.
@@ -15,5 +15,18 @@ contextBridge.exposeInMainWorld('api', {
   saveFileAs: (payload) => ipcRenderer.invoke('save-file-as', payload),
   confirmUnsaved: (payload) => ipcRenderer.invoke('confirm-unsaved', payload),
   saveSession: (session) => ipcRenderer.send('save-session', session),
+  revealInFinder: (filePath) => ipcRenderer.send('reveal-in-finder', filePath),
+  openPath: (filePath) => ipcRenderer.send('open-path', filePath),
+  // Electron 32+ removed File.path; webUtils.getPathForFile is the supported way
+  // to resolve a dropped/selected File to an absolute path from the renderer.
+  pathForFile: (file) => {
+    try {
+      return webUtils && webUtils.getPathForFile ? webUtils.getPathForFile(file) : (file && file.path) || null;
+    } catch {
+      return (file && file.path) || null;
+    }
+  },
+  print: () => ipcRenderer.send('print'),
+  exportPdf: (payload) => ipcRenderer.invoke('export-pdf', payload),
   quit: () => ipcRenderer.send('do-quit'),
 });

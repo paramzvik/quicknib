@@ -161,9 +161,14 @@ function buildMenu() {
                   { label: 'Clear Menu', click: () => clearRecent() },
                 ],
         },
+        { label: 'Reopen Closed Tab', accelerator: 'CmdOrCtrl+Shift+N', click: () => sendMenu('reopen-tab') },
         { type: 'separator' },
         { label: 'Save', accelerator: 'CmdOrCtrl+S', click: () => sendMenu('save') },
         { label: 'Save As…', accelerator: 'CmdOrCtrl+Shift+S', click: () => sendMenu('save-as') },
+        { type: 'separator' },
+        { label: 'Reveal in Finder', click: () => sendMenu('reveal-in-finder') },
+        { label: 'Print…', accelerator: 'CmdOrCtrl+P', click: () => sendMenu('print') },
+        { label: 'Export to PDF…', click: () => sendMenu('export-pdf') },
         { type: 'separator' },
         { label: 'Close Tab', accelerator: 'CmdOrCtrl+W', click: () => sendMenu('close-tab') },
       ],
@@ -183,6 +188,21 @@ function buildMenu() {
         { label: 'Find and Replace', accelerator: 'CmdOrCtrl+Alt+F', click: () => sendMenu('replace') },
         { type: 'separator' },
         { label: 'Go to Line…', accelerator: 'CmdOrCtrl+G', click: () => sendMenu('goto-line') },
+        { label: 'Toggle Comment', accelerator: 'CmdOrCtrl+/', click: () => sendMenu('toggle-comment') },
+        { type: 'separator' },
+        { label: 'Duplicate Line', accelerator: 'Shift+Alt+Down', click: () => sendMenu('dup-line') },
+        { label: 'Move Line Up', accelerator: 'Alt+Up', click: () => sendMenu('move-line-up') },
+        { label: 'Move Line Down', accelerator: 'Alt+Down', click: () => sendMenu('move-line-down') },
+        { type: 'separator' },
+        { label: 'Insert Date and Time', accelerator: 'F5', click: () => sendMenu('insert-datetime') },
+        { label: 'Trim Trailing Whitespace', click: () => sendMenu('trim-whitespace') },
+        {
+          label: 'Line Endings',
+          submenu: [
+            { label: 'Convert to LF (Unix)', click: () => sendMenu('eol-lf') },
+            { label: 'Convert to CRLF (Windows)', click: () => sendMenu('eol-crlf') },
+          ],
+        },
       ],
     },
     {
@@ -304,6 +324,40 @@ ipcMain.handle('confirm-unsaved', async (_evt, { name }) => {
 // Session persistence: renderer sends its open-tab snapshot; we store it.
 ipcMain.on('save-session', (_evt, session) => {
   writeJson('session.json', session || []);
+});
+
+// Reveal a file in Finder.
+ipcMain.on('reveal-in-finder', (_evt, filePath) => {
+  if (filePath) shell.showItemInFolder(filePath);
+});
+
+// Open a file path (e.g. from a drag-and-drop onto the window).
+ipcMain.on('open-path', (_evt, filePath) => {
+  if (filePath) readAndSend(filePath);
+});
+
+// Print the current window contents (native print dialog).
+ipcMain.on('print', () => {
+  if (mainWindow) mainWindow.webContents.print({ silent: false, printBackground: true });
+});
+
+// Export the current window contents to a user-chosen PDF file.
+ipcMain.handle('export-pdf', async (_evt, { defaultName }) => {
+  if (!mainWindow) return { ok: false };
+  const { canceled, filePath } = await dialog.showSaveDialog(mainWindow, {
+    title: 'Export to PDF',
+    defaultPath: (defaultName || 'document') + '.pdf',
+    filters: [{ name: 'PDF', extensions: ['pdf'] }],
+  });
+  if (canceled || !filePath) return { ok: false, canceled: true };
+  try {
+    const data = await mainWindow.webContents.printToPDF({ printBackground: true });
+    await fs.writeFile(filePath, data);
+    return { ok: true, path: filePath };
+  } catch (err) {
+    dialog.showErrorBox('Could not export PDF', err.message);
+    return { ok: false, error: err.message };
+  }
 });
 
 // Renderer signals it's safe to actually close the window (after handling dirty tabs).

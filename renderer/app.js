@@ -4,10 +4,11 @@ const { Editor } = require('./editor.js');
 const { TabStore } = require('./tabs.js');
 const { displayName } = require('./languages.js');
 const { renderMarkdown } = require('./markdown.js');
+const { convertLineEndings, trimTrailingWhitespace, textStats } = require('./textops.js');
 
 // ---- persisted view prefs ----
 const PREFS_KEY = 'notepad.prefs';
-const DEFAULT_PREFS = { dark: true, fontSize: 14, wordWrap: false, indent: { type: 'spaces', width: 2 } };
+const DEFAULT_PREFS = { dark: true, fontSize: 14, wordWrap: false, indent: { type: 'spaces', width: 2 }, trimOnSave: false };
 function loadPrefs() {
   try {
     const saved = JSON.parse(localStorage.getItem(PREFS_KEY) || '{}');
@@ -48,9 +49,10 @@ const editor = new Editor(editorHost, {
     if (store.active) store.updateContent(store.active.id, content);
     if (previewVisible) renderPreview();
   },
-  onCursor: ({ line, col, chars }) => {
+  onCursor: ({ line, col }) => {
     statusPos.textContent = `Ln ${line}, Col ${col}`;
-    statusChars.textContent = `${chars} chars`;
+    const { chars, words, lines } = textStats(editor.getContent());
+    statusChars.textContent = `${lines} lines · ${words} words · ${chars} chars`;
   },
 });
 
@@ -157,10 +159,22 @@ function newTab() {
   store.newTab();
 }
 
+// Optionally trim trailing whitespace before writing. If it changes the active
+// editor's content, push the trimmed text back into the editor so the view matches disk.
+function contentForSave(tab) {
+  if (!prefs.trimOnSave) return tab.content;
+  const trimmed = trimTrailingWhitespace(tab.content);
+  if (trimmed !== tab.content) {
+    store.updateContent(tab.id, trimmed);
+    if (tab.id === displayedTabId) editor.setDocument(trimmed, tab.language);
+  }
+  return trimmed;
+}
+
 async function saveActive() {
   const tab = store.active;
   if (!tab) return false;
-  const res = await window.api.saveFile({ path: tab.path, content: tab.content });
+  const res = await window.api.saveFile({ path: tab.path, content: contentForSave(tab) });
   if (res && res.path) {
     store.markSaved(tab.id, res.path);
     return true;
@@ -171,7 +185,7 @@ async function saveActive() {
 async function saveActiveAs() {
   const tab = store.active;
   if (!tab) return false;
-  const res = await window.api.saveFileAs({ content: tab.content, defaultPath: tab.path || tab.name });
+  const res = await window.api.saveFileAs({ content: contentForSave(tab), defaultPath: tab.path || tab.name });
   if (res && res.path) {
     store.markSaved(tab.id, res.path);
     return true;
@@ -183,7 +197,7 @@ async function saveActiveAs() {
 async function saveTabIfPathed(id) {
   const tab = store.tabs.find((t) => t.id === id);
   if (!tab || !tab.path || !tab.dirty) return;
-  const res = await window.api.saveFile({ path: tab.path, content: tab.content });
+  const res = await window.api.saveFile({ path: tab.path, content: contentForSave(tab) });
   if (res && res.path) store.markSaved(tab.id, res.path);
 }
 
@@ -262,6 +276,44 @@ function setIndentWidth(width) {
   savePrefs(prefs);
 }
 
+// ---- new editor/file actions ----
+function insertDateTime() {
+  // Locale date + time, e.g. "7/14/2026, 3:04:22 PM"
+  editor.insertText(new Date().toLocaleString());
+}
+
+function trimActiveWhitespace() {
+  const tab = store.active;
+  if (!tab) return;
+  const trimmed = trimTrailingWhitespace(editor.getContent());
+  if (trimmed !== editor.getContent()) {
+    editor.setDocument(trimmed, tab.language);
+    store.updateContent(tab.id, trimmed);
+  }
+}
+
+function convertEol(target) {
+  const tab = store.active;
+  if (!tab) return;
+  const converted = convertLineEndings(editor.getContent(), target);
+  editor.setDocument(converted, tab.language);
+  store.setEol(tab.id, target, converted);
+}
+
+function reopenClosedTab() {
+  store.reopenClosed();
+}
+
+function revealInFinder() {
+  const tab = store.active;
+  if (tab && tab.path) window.api.revealInFinder(tab.path);
+}
+
+async function exportPdf() {
+  const tab = store.active;
+  await window.api.exportPdf({ defaultName: tab ? tab.name.replace(/\.[^.]+$/, '') : 'document' });
+}
+
 // ---- menu wiring (from main via preload) ----
 window.api.onMenu((action) => {
   switch (action) {
@@ -272,6 +324,18 @@ window.api.onMenu((action) => {
     case 'find': editor.openFind(); break;
     case 'replace': editor.openFind(); break; // CM search panel includes replace
     case 'goto-line': editor.gotoLine(); break;
+    case 'toggle-comment': editor.toggleComment(); break;
+    case 'dup-line': editor.duplicateLine(); break;
+    case 'move-line-up': editor.moveLine('up'); break;
+    case 'move-line-down': editor.moveLine('down'); break;
+    case 'insert-datetime': insertDateTime(); break;
+    case 'trim-whitespace': trimActiveWhitespace(); break;
+    case 'eol-lf': convertEol('LF'); break;
+    case 'eol-crlf': convertEol('CRLF'); break;
+    case 'reopen-tab': reopenClosedTab(); break;
+    case 'reveal-in-finder': revealInFinder(); break;
+    case 'print': window.api.print(); break;
+    case 'export-pdf': exportPdf(); break;
     case 'toggle-theme': toggleTheme(); break;
     case 'toggle-word-wrap': toggleWordWrap(); break;
     case 'toggle-preview': togglePreview(); break;
@@ -308,6 +372,24 @@ window.api.onRestoreSession((session) => {
 window.addEventListener('blur', () => {
   for (const tab of store.dirtyTabs()) {
     if (tab.path) saveTabIfPathed(tab.id);
+  }
+});
+
+// Drag-and-drop files onto the window to open them. The renderer can't read the
+// file itself (sandboxed), but Electron exposes the dropped file's path; we hand
+// that to main, which reads it through the normal open flow.
+window.addEventListener('dragover', (e) => {
+  e.preventDefault();
+  e.stopPropagation();
+});
+window.addEventListener('drop', (e) => {
+  e.preventDefault();
+  e.stopPropagation();
+  const files = e.dataTransfer && e.dataTransfer.files;
+  if (!files || files.length === 0) return;
+  for (const f of files) {
+    const p = window.api.pathForFile(f);
+    if (p) window.api.openPath(p);
   }
 });
 

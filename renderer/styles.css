@@ -170,6 +170,18 @@ body {
 #preview a { color: var(--accent); }
 #preview img { max-width: 100%; }
 
+/* ---- print: show only the document, drop app chrome ---- */
+@media print {
+  #tab-bar, #status-bar, .cm-gutters, .cm-panels { display: none !important; }
+  html, body, #main, #editor { height: auto !important; overflow: visible !important; }
+  .cm-editor, .cm-scroller { height: auto !important; overflow: visible !important; }
+  .cm-content { white-space: pre-wrap !important; }
+  /* If markdown preview is open, print the rendered preview instead of the editor. */
+  #preview:not(.hidden) { border: none; padding: 0; }
+  #preview:not(.hidden) ~ #editor, #main:has(#preview:not(.hidden)) #editor { display: none; }
+  body { background: #fff; color: #000; }
+}
+
 .cm-editor {
   height: 100%;
 }
