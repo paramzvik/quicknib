@@ -27,12 +27,23 @@ function readJson(name, fallback) {
     return fallback;
   }
 }
+// Returns true on success, false if the write failed. Callers that don't care
+// (recent files, window bounds) can ignore it; the session-save path checks it so
+// the renderer's await reports the real disk outcome instead of a hardcoded true.
 function writeJson(name, data) {
   try {
     fsSync.writeFileSync(userDataFile(name), JSON.stringify(data), 'utf8');
-  } catch {
-    /* non-fatal */
+    return true;
+  } catch (err) {
+    console.error('writeJson failed for', name, err);
+    return false;
   }
+}
+
+// Single source of truth for persisting the session to disk (DRY: both the
+// fire-and-forget and the awaitable IPC handlers route through here).
+function persistSession(session) {
+  return writeJson('session.json', session || {});
 }
 
 // Recent files list (most-recent first, capped).
@@ -330,16 +341,18 @@ ipcMain.handle('confirm-unsaved', async (_evt, { name }) => {
 });
 
 // Session persistence: renderer sends its open-tab snapshot; we store it.
+// Fire-and-forget — used during normal editing (debounced).
 ipcMain.on('save-session', (_evt, session) => {
-  writeJson('session.json', session || []);
+  persistSession(session);
 });
 
-// Awaitable variant: the renderer awaits this on the quit path so the file is
-// written to disk before the app process terminates (fire-and-forget send() can
-// be lost if the process exits first).
-ipcMain.handle('save-session-sync', (_evt, session) => {
-  writeJson('session.json', session || []);
-  return true;
+// Awaitable variant used on the quit path. Both handlers write synchronously on the
+// main side; the difference is IPC delivery: send() is fire-and-forget (the renderer
+// may exit before the message is drained) whereas invoke() lets the renderer await
+// delivery, so the write is guaranteed to have run before the process terminates.
+// Returns the REAL disk outcome so the renderer can react to a failed write.
+ipcMain.handle('save-session-await', (_evt, session) => {
+  return persistSession(session); // true on success, false if the write failed
 });
 
 // Reveal a file in Finder.
@@ -386,6 +399,15 @@ ipcMain.on('do-quit', () => {
     mainWindow.__forceClose = true;
   }
   app.quit();
+  // Defense-in-depth: if app.quit() is somehow aborted (a future listener vetoes,
+  // or the OS keeps the window), don't leave __forceClose permanently armed — that
+  // would let a later manual window close bypass the unsaved-changes prompt.
+  setTimeout(() => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.__forceClose = false;
+      isQuitting = false;
+    }
+  }, 1000);
 });
 
 // Open a file that was double-clicked in Finder (macOS).
@@ -403,14 +425,17 @@ app.on('open-file', (event, filePath) => {
 
 app.whenReady().then(() => {
   recentFiles = readJson('recent-files.json', []);
-  const session = readJson('session.json', []);
+  // Session is the object shape produced by TabStore.serialize(): { activeIndex, tabs }.
+  // Default to an empty object; the renderer's restore() treats a missing/empty tabs
+  // array as "nothing to restore" and opens a blank tab instead.
+  const session = readJson('session.json', {});
   buildMenu();
   createWindow();
 
   mainWindow.webContents.once('did-finish-load', () => {
-    // Restore a previous session if there is one; the renderer decides whether
-    // to open a blank tab based on this being empty or not.
-    mainWindow.webContents.send('restore-session', Array.isArray(session) ? session : []);
+    // Hand the persisted session to the renderer; restore() decides whether to
+    // reopen tabs or fall back to a single blank Untitled tab.
+    mainWindow.webContents.send('restore-session', session && typeof session === 'object' ? session : {});
     for (const f of pendingOpenFiles.splice(0)) readAndSend(f);
   });
 

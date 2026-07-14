@@ -219,17 +219,38 @@ async function closeTab(id) {
   return true;
 }
 
-// Quit flow: close every dirty tab (prompting), then tell main to quit.
+// Quit flow: snapshot the session, prompt for each dirty tab, then tell main to quit.
+// Guarded against re-entrancy: a second quit gesture while a save dialog is open must
+// not start a parallel run (which would double-prompt and race the session write).
+let quitInProgress = false;
 async function handleBeforeQuit() {
-  const dirty = store.dirtyTabs();
-  for (const tab of dirty) {
-    const ok = await closeTab(tab.id);
-    if (!ok) return; // user cancelled → stay open
+  if (quitInProgress) return;
+  quitInProgress = true;
+  try {
+    // Cancel any pending debounced save so a late fire-and-forget write can't race
+    // (or overwrite) the awaited snapshot below.
+    clearTimeout(sessionTimer);
+
+    // Snapshot EVERYTHING currently open BEFORE closing dirty tabs, and await the
+    // write so it reaches disk before the process exits. Capturing here (not after
+    // the loop) means tabs the user chooses to Save — which closeTab removes from the
+    // store — are still in the restored session, and a dirty tab the user declines to
+    // save is preserved with its unsaved content (crash-recovery semantics).
+    await window.api.saveSessionAwait(store.serialize());
+
+    for (const tab of store.dirtyTabs()) {
+      const ok = await closeTab(tab.id);
+      if (!ok) {
+        quitInProgress = false; // user cancelled → stay open, allow future quits
+        return;
+      }
+    }
+    window.api.quit();
+  } catch (err) {
+    // Never let a rejected IPC call leave the app unquittable: log and quit anyway.
+    console.error('quit flow error:', err);
+    window.api.quit();
   }
-  // Persist the session AFTER dirty tabs are resolved, and AWAIT it so the file is
-  // on disk before we ask main to terminate — otherwise the write can be lost.
-  await window.api.saveSessionSync(store.serialize());
-  window.api.quit();
 }
 
 // ---- session persistence (debounced) ----
