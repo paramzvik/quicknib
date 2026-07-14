@@ -32,16 +32,31 @@ Built with Electron + CodeMirror 6.
 |---------|-----|
 | New tab | **⌘N** or File → New Tab |
 | Open file (new tab) | **⌘O** or File → Open… (multi-select supported) |
-| Save | **⌘S** |
-| Save As | **⇧⌘S** |
+| Open Recent | File → Open Recent (last 10) |
+| Save / Save As | **⌘S** / **⇧⌘S** |
 | Close tab | **⌘W** (prompts if unsaved) |
 | Find / Replace | **⌘F** / **⌘⌥F** |
+| Go to Line | **⌃G** |
 | Toggle light/dark | **⇧⌘T** |
+| Word wrap | **⌥⌘W** |
+| Markdown preview (split) | **⇧⌘M** (markdown files only) |
+| Indentation | View → Indentation (Tabs/Spaces, width 2/4/8) |
 | Zoom text | **⌘+** / **⌘−** / **⌘0** to reset |
+| Multi-cursor | **⌥-click** to add cursors; **⌥-drag** for column selection |
+| Auto-close brackets | automatic when typing `(`, `[`, `{`, quotes |
 
 **Syntax highlighting** is automatic by extension: `.js .ts .jsx .tsx .py .json .html .css
 .md .xml .yaml/.yml .sql .java .c/.cpp .rs .go .php .sh` and more. Unknown extensions open
 as plain text.
+
+**It remembers your work:**
+- **Session restore** — reopens the tabs you had open when you last quit.
+- **Window position/size** — reopens where you left it.
+- **Auto-save on blur** — saved files (with a path) are written automatically when the
+  window loses focus. Untitled tabs are never silently saved.
+
+The status bar shows line/column, language, character count, and encoding + line ending
+(**UTF-8 · LF/CRLF**).
 
 Double-clicking a file in Finder with Notepad set as the opener also works.
 
