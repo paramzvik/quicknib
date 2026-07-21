@@ -3,11 +3,54 @@
 // CodeMirror 6 editor wrapper. One EditorView, reconfigured per active tab via
 // compartments (language, theme, font size). Keeps all CM wiring in one place.
 
-const { EditorState, Compartment } = require('@codemirror/state');
-const { EditorView, keymap, lineNumbers, highlightActiveLine, highlightActiveLineGutter, drawSelection, rectangularSelection, crosshairCursor } = require('@codemirror/view');
-const { defaultKeymap, history, historyKeymap, indentWithTab, toggleComment, copyLineDown, copyLineUp, moveLineDown, moveLineUp } = require('@codemirror/commands');
-const { syntaxHighlighting, defaultHighlightStyle, indentOnInput, bracketMatching, foldGutter, foldKeymap, indentUnit } = require('@codemirror/language');
-const { searchKeymap, highlightSelectionMatches, openSearchPanel, search, gotoLine } = require('@codemirror/search');
+const {
+  EditorState,
+  Compartment,
+  StateField,
+  StateEffect,
+  RangeSet,
+} = require('@codemirror/state');
+const {
+  EditorView,
+  keymap,
+  lineNumbers,
+  highlightActiveLine,
+  highlightActiveLineGutter,
+  drawSelection,
+  rectangularSelection,
+  crosshairCursor,
+  gutter,
+  GutterMarker,
+} = require('@codemirror/view');
+const {
+  defaultKeymap,
+  history,
+  historyKeymap,
+  indentWithTab,
+  toggleComment,
+  copyLineDown,
+  copyLineUp,
+  moveLineDown,
+  moveLineUp,
+} = require('@codemirror/commands');
+const {
+  syntaxHighlighting,
+  defaultHighlightStyle,
+  indentOnInput,
+  bracketMatching,
+  foldGutter,
+  foldKeymap,
+  indentUnit,
+} = require('@codemirror/language');
+const {
+  searchKeymap,
+  highlightSelectionMatches,
+  openSearchPanel,
+  search,
+  gotoLine,
+  findNext,
+  findPrevious,
+} = require('@codemirror/search');
 const { closeBrackets, closeBracketsKeymap } = require('@codemirror/autocomplete');
 const { oneDark } = require('@codemirror/theme-one-dark');
 
@@ -31,7 +74,6 @@ const langLoaders = {
   php: () => require('@codemirror/lang-php').php(),
 };
 
-// Go and Shell come from legacy-modes (no dedicated CM6 package).
 function legacyMode(name) {
   const { StreamLanguage } = require('@codemirror/language');
   if (name === 'go') {
@@ -45,7 +87,6 @@ function legacyMode(name) {
   return null;
 }
 
-// Resolve a language key to a CM extension, or null for plaintext / unknown.
 function languageExtension(langKey) {
   if (langLoaders[langKey]) {
     try {
@@ -63,17 +104,83 @@ function languageExtension(langKey) {
       return null;
     }
   }
-  return null; // plaintext
+  return null;
 }
 
-// Compartments let us swap config without rebuilding the whole state.
 const languageConf = new Compartment();
 const themeConf = new Compartment();
 const fontConf = new Compartment();
 const wrapConf = new Compartment();
 const indentConf = new Compartment();
 
-// Build the indent extension for a given indent setting.
+// ---- bookmarks (line numbers, 1-based) ----
+const setBookmarksEffect = StateEffect.define();
+const toggleBookmarkEffect = StateEffect.define();
+
+class BookmarkMarker extends GutterMarker {
+  toDOM() {
+    const el = document.createElement('div');
+    el.className = 'cm-bookmark';
+    el.title = 'Bookmark';
+    el.textContent = '●';
+    return el;
+  }
+}
+const bookmarkMarker = new BookmarkMarker();
+
+const bookmarksField = StateField.define({
+  create() {
+    return new Set();
+  },
+  update(value, tr) {
+    let next = value;
+    for (const e of tr.effects) {
+      if (e.is(setBookmarksEffect)) {
+        next = new Set(e.value || []);
+      } else if (e.is(toggleBookmarkEffect)) {
+        next = new Set(value);
+        const line = e.value;
+        if (next.has(line)) next.delete(line);
+        else next.add(line);
+      }
+    }
+    // Map bookmarks through document changes (line inserts/deletes).
+    if (tr.docChanged && next.size) {
+      const mapped = new Set();
+      const doc = tr.state.doc;
+      for (const lineNo of next) {
+        try {
+          // Approximate: map the start of that line through changes.
+          const oldDoc = tr.startState.doc;
+          const clamped = Math.min(Math.max(1, lineNo), oldDoc.lines);
+          const oldPos = oldDoc.line(clamped).from;
+          const newPos = tr.changes.mapPos(oldPos, 1);
+          const newLine = doc.lineAt(Math.min(newPos, doc.length)).number;
+          mapped.add(newLine);
+        } catch {
+          /* drop invalid */
+        }
+      }
+      next = mapped;
+    }
+    return next;
+  },
+});
+
+const bookmarkGutter = gutter({
+  class: 'cm-bookmark-gutter',
+  markers: (view) => {
+    const set = view.state.field(bookmarksField);
+    const builder = [];
+    for (const lineNo of set) {
+      if (lineNo < 1 || lineNo > view.state.doc.lines) continue;
+      const line = view.state.doc.line(lineNo);
+      builder.push(bookmarkMarker.range(line.from));
+    }
+    return RangeSet.of(builder, true);
+  },
+});
+
 function indentExtension({ type, width }) {
   const unit = type === 'spaces' ? ' '.repeat(width) : '\t';
   return indentUnit.of(unit);
@@ -84,15 +191,24 @@ function fontTheme(px) {
     '&': { fontSize: `${px}px` },
     '.cm-content': { fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Monaco, monospace' },
     '.cm-gutters': { fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Monaco, monospace' },
+    '.cm-bookmark-gutter': { width: '12px', minWidth: '12px' },
+    '.cm-bookmark': {
+      color: '#f5a623',
+      fontSize: '9px',
+      lineHeight: '1',
+      textAlign: 'center',
+      marginTop: '2px',
+    },
   });
 }
 
-// Base extensions common to every document.
-function baseExtensions(onChange, onCursor) {
+function baseExtensions(onChange, onCursor, onBookmarksChange) {
   return [
     lineNumbers(),
     highlightActiveLineGutter(),
     foldGutter(),
+    bookmarksField,
+    bookmarkGutter,
     history(),
     drawSelection(),
     indentOnInput(),
@@ -100,7 +216,6 @@ function baseExtensions(onChange, onCursor) {
     closeBrackets(),
     highlightActiveLine(),
     highlightSelectionMatches(),
-    // Multi-cursor: Alt/Opt-click adds cursors; Opt-drag makes a column selection.
     EditorState.allowMultipleSelections.of(true),
     rectangularSelection(),
     crosshairCursor(),
@@ -113,12 +228,18 @@ function baseExtensions(onChange, onCursor) {
       ...searchKeymap,
       ...foldKeymap,
       indentWithTab,
-      // Editor conveniences.
       { key: 'Mod-/', run: toggleComment },
       { key: 'Shift-Alt-ArrowDown', run: copyLineDown },
       { key: 'Shift-Alt-ArrowUp', run: copyLineUp },
       { key: 'Alt-ArrowDown', run: moveLineDown },
       { key: 'Alt-ArrowUp', run: moveLineUp },
+      { key: 'F2', run: (view) => {
+        const line = view.state.doc.lineAt(view.state.selection.main.head).number;
+        view.dispatch({ effects: toggleBookmarkEffect.of(line) });
+        return true;
+      } },
+      { key: 'Shift-F2', run: (view) => jumpBookmark(view, -1) },
+      { key: 'Mod-F2', run: (view) => jumpBookmark(view, 1) },
     ]),
     EditorView.updateListener.of((update) => {
       if (update.docChanged && onChange) onChange(update.state.doc.toString());
@@ -131,14 +252,39 @@ function baseExtensions(onChange, onCursor) {
           chars: update.state.doc.length,
         });
       }
+      if (onBookmarksChange && update.transactions.some((tr) => tr.effects.some((e) => e.is(toggleBookmarkEffect) || e.is(setBookmarksEffect)))) {
+        onBookmarksChange([...update.state.field(bookmarksField)].sort((a, b) => a - b));
+      } else if (onBookmarksChange && update.docChanged) {
+        onBookmarksChange([...update.state.field(bookmarksField)].sort((a, b) => a - b));
+      }
     }),
   ];
 }
 
+function jumpBookmark(view, dir) {
+  const marks = [...view.state.field(bookmarksField)].sort((a, b) => a - b);
+  if (marks.length === 0) return false;
+  const cur = view.state.doc.lineAt(view.state.selection.main.head).number;
+  let target;
+  if (dir > 0) {
+    target = marks.find((l) => l > cur) ?? marks[0];
+  } else {
+    const before = marks.filter((l) => l < cur);
+    target = before.length ? before[before.length - 1] : marks[marks.length - 1];
+  }
+  const line = view.state.doc.line(Math.min(target, view.state.doc.lines));
+  view.dispatch({
+    selection: { anchor: line.from },
+    scrollIntoView: true,
+  });
+  return true;
+}
+
 class Editor {
-  constructor(parent, { onChange, onCursor, dark, fontSize, wordWrap, indent }) {
+  constructor(parent, { onChange, onCursor, onBookmarksChange, dark, fontSize, wordWrap, indent }) {
     this.onChange = onChange;
     this.onCursor = onCursor;
+    this.onBookmarksChange = onBookmarksChange;
     this.dark = dark;
     this.fontSize = fontSize;
     this.wordWrap = !!wordWrap;
@@ -147,7 +293,7 @@ class Editor {
     const state = EditorState.create({
       doc: '',
       extensions: [
-        ...baseExtensions(onChange, onCursor),
+        ...baseExtensions(onChange, onCursor, onBookmarksChange),
         languageConf.of([]),
         themeConf.of(dark ? oneDark : []),
         fontConf.of(fontTheme(fontSize)),
@@ -158,18 +304,16 @@ class Editor {
     this.view = new EditorView({ state, parent });
   }
 
-  // Replace the entire document + language (used when switching tabs).
-  setDocument(content, langKey) {
+  setDocument(content, langKey, bookmarks = []) {
     const langExt = languageExtension(langKey) || [];
     this.view.dispatch({
       changes: { from: 0, to: this.view.state.doc.length, insert: content },
-      effects: languageConf.reconfigure(langExt),
+      effects: [languageConf.reconfigure(langExt), setBookmarksEffect.of(bookmarks || [])],
       selection: { anchor: 0 },
       scrollIntoView: true,
     });
   }
 
-  // Change just the language (e.g. after Save As to a new extension).
   setLanguage(langKey) {
     const langExt = languageExtension(langKey) || [];
     this.view.dispatch({ effects: languageConf.reconfigure(langExt) });
@@ -177,6 +321,69 @@ class Editor {
 
   getContent() {
     return this.view.state.doc.toString();
+  }
+
+  getSelection() {
+    const main = this.view.state.selection.main;
+    return { anchor: main.anchor, head: main.head };
+  }
+
+  setSelection(sel) {
+    if (!sel) return;
+    const len = this.view.state.doc.length;
+    this.view.dispatch({
+      selection: {
+        anchor: Math.max(0, Math.min(sel.anchor, len)),
+        head: Math.max(0, Math.min(sel.head, len)),
+      },
+    });
+  }
+
+  getSelectionLineCol() {
+    const { anchor, head } = this.view.state.selection.main;
+    const anchorLine = this.view.state.doc.lineAt(anchor);
+    const headLine = this.view.state.doc.lineAt(head);
+    return {
+      anchor: { line: anchorLine.number, col: anchor - anchorLine.from + 1 },
+      head: { line: headLine.number, col: head - headLine.from + 1 },
+    };
+  }
+
+  setSelectionLineCol(sel) {
+    if (!sel) return;
+    const doc = this.view.state.doc;
+    const clampLine = (n) => Math.max(1, Math.min(n, doc.lines));
+    const anchorLine = doc.line(clampLine(sel.anchor.line));
+    const headLine = doc.line(clampLine(sel.head.line));
+    const anchor = Math.min(anchorLine.from + sel.anchor.col - 1, anchorLine.to);
+    const head = Math.min(headLine.from + sel.head.col - 1, headLine.to);
+    this.view.dispatch({ selection: { anchor, head } });
+  }
+
+  // Selected text, or whole document if selection is empty (for case tools).
+  getTransformRange() {
+    const main = this.view.state.selection.main;
+    if (main.from !== main.to) {
+      return { from: main.from, to: main.to, text: this.view.state.doc.sliceString(main.from, main.to) };
+    }
+    return { from: 0, to: this.view.state.doc.length, text: this.view.state.doc.toString() };
+  }
+
+  replaceRange(from, to, text) {
+    this.view.dispatch({
+      changes: { from, to, insert: text },
+      selection: { anchor: from, head: from + text.length },
+    });
+    this.view.focus();
+  }
+
+  getScroll() {
+    return { left: this.view.scrollDOM.scrollLeft, top: this.view.scrollDOM.scrollTop };
+  }
+
+  setScroll(pos) {
+    if (!pos) return;
+    this.view.scrollDOM.scrollTo(pos.left, pos.top);
   }
 
   setTheme(dark) {
@@ -201,11 +408,21 @@ class Editor {
 
   setIndent(indent) {
     this.indent = indent;
-    this.view.dispatch({ effects: indentConf.reconfigure(indentExtension(indent)) });
+    this.view.dispatch({ effects: indentConf.reconfigure(indentExtension(this.indent)) });
   }
 
   gotoLine() {
     gotoLine(this.view);
+  }
+
+  findNext() {
+    findNext(this.view);
+    this.view.focus();
+  }
+
+  findPrevious() {
+    findPrevious(this.view);
+    this.view.focus();
   }
 
   toggleComment() {
@@ -223,7 +440,30 @@ class Editor {
     this.view.focus();
   }
 
-  // Insert text at the primary cursor (replacing any selection).
+  toggleBookmark() {
+    const line = this.view.state.doc.lineAt(this.view.state.selection.main.head).number;
+    this.view.dispatch({ effects: toggleBookmarkEffect.of(line) });
+    this.view.focus();
+  }
+
+  nextBookmark() {
+    jumpBookmark(this.view, 1);
+    this.view.focus();
+  }
+
+  prevBookmark() {
+    jumpBookmark(this.view, -1);
+    this.view.focus();
+  }
+
+  getBookmarks() {
+    return [...this.view.state.field(bookmarksField)].sort((a, b) => a - b);
+  }
+
+  setBookmarks(lines) {
+    this.view.dispatch({ effects: setBookmarksEffect.of(lines || []) });
+  }
+
   insertText(text) {
     const { from, to } = this.view.state.selection.main;
     this.view.dispatch({
@@ -239,6 +479,10 @@ class Editor {
 
   focus() {
     this.view.focus();
+  }
+
+  destroy() {
+    this.view.destroy();
   }
 }
 

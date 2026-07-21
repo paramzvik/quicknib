@@ -5,8 +5,6 @@
 
 const { languageForPath } = require('./languages.js');
 
-let nextId = 1;
-
 // Detect line-ending style from content. CRLF if any \r\n present, else LF.
 function detectEol(content) {
   return /\r\n/.test(content || '') ? 'CRLF' : 'LF';
@@ -14,10 +12,11 @@ function detectEol(content) {
 
 class TabStore {
   constructor(onRender) {
-    this.tabs = [];      // { id, path|null, name, content, language, dirty, eol }
+    this.tabs = []; // { id, path|null, name, content, language, dirty, eol, langOverride, bookmarks, truncated }
     this.activeId = null;
-    this.onRender = onRender; // called whenever tab list/active changes
-    this.closedStack = []; // recently closed tabs, for reopen (most-recent last)
+    this.onRender = onRender;
+    this.closedStack = [];
+    this.nextId = 1;
   }
 
   get active() {
@@ -28,16 +27,18 @@ class TabStore {
     if (this.onRender) this.onRender(this.tabs, this.activeId);
   }
 
-  // Create a blank untitled tab.
-  newTab() {
+  newTab(content = '', name = 'Untitled') {
     const tab = {
-      id: nextId++,
+      id: this.nextId++,
       path: null,
-      name: 'Untitled',
-      content: '',
+      name,
+      content: content || '',
       language: 'plaintext',
-      dirty: false,
-      eol: 'LF',
+      dirty: !!(content && content.length),
+      eol: detectEol(content),
+      langOverride: false,
+      bookmarks: [],
+      truncated: false,
     };
     this.tabs.push(tab);
     this.activeId = tab.id;
@@ -46,23 +47,32 @@ class TabStore {
   }
 
   // Open a file. If already open, focus it instead of duplicating.
-  openFile(filePath, content) {
+  // opts: { truncated?: boolean }
+  openFile(filePath, content, opts = {}) {
     const existing = this.tabs.find((t) => t.path === filePath);
     if (existing) {
-      existing.content = content; // refresh from disk
+      existing.content = content;
+      existing.eol = detectEol(content);
       existing.dirty = false;
+      existing.truncated = !!opts.truncated;
+      if (!existing.langOverride) {
+        existing.language = languageForPath(filePath);
+      }
       this.activeId = existing.id;
       this._render();
       return existing;
     }
     const tab = {
-      id: nextId++,
+      id: this.nextId++,
       path: filePath,
       name: basename(filePath),
       content,
       language: languageForPath(filePath),
       dirty: false,
       eol: detectEol(content),
+      langOverride: false,
+      bookmarks: [],
+      truncated: !!opts.truncated,
     };
     this.tabs.push(tab);
     this.activeId = tab.id;
@@ -77,7 +87,6 @@ class TabStore {
     }
   }
 
-  // Rotate the active tab by delta (+1 next, -1 previous), wrapping around.
   activateRelative(delta) {
     if (this.tabs.length === 0) return;
     const cur = this.tabs.findIndex((t) => t.id === this.activeId);
@@ -87,7 +96,6 @@ class TabStore {
     this._render();
   }
 
-  // Move a tab to a new index (drag-to-reorder). Clamps toIndex into range.
   moveTab(id, toIndex) {
     const from = this.tabs.findIndex((t) => t.id === id);
     if (from === -1) return;
@@ -98,14 +106,12 @@ class TabStore {
     this._render();
   }
 
-  // Remove a tab; pick a sensible neighbor as the new active tab.
   close(id) {
     const idx = this.tabs.findIndex((t) => t.id === id);
     if (idx === -1) return;
     const [removed] = this.tabs.splice(idx, 1);
-    // Remember it for reopen, unless it was a truly empty untitled tab (nothing to restore).
     if (removed && (removed.path || removed.content)) {
-      this.closedStack.push({ ...removed, index: idx });
+      this.closedStack.push({ ...removed, index: idx, bookmarks: [...(removed.bookmarks || [])] });
       if (this.closedStack.length > 20) this.closedStack.shift();
     }
     if (this.activeId === id) {
@@ -115,20 +121,21 @@ class TabStore {
     this._render();
   }
 
-  // Reopen the most recently closed tab. Returns the reopened tab, or null if none.
   reopenClosed() {
     const last = this.closedStack.pop();
     if (!last) return null;
     const tab = {
-      id: nextId++,
+      id: this.nextId++,
       path: last.path,
       name: last.name,
       content: last.content,
       language: last.language,
       dirty: last.dirty,
       eol: last.eol,
+      langOverride: !!last.langOverride,
+      bookmarks: Array.isArray(last.bookmarks) ? [...last.bookmarks] : [],
+      truncated: !!last.truncated,
     };
-    // Reinsert at its original position when still valid, else append.
     const at = typeof last.index === 'number' && last.index <= this.tabs.length ? last.index : this.tabs.length;
     this.tabs.splice(at, 0, tab);
     this.activeId = tab.id;
@@ -136,7 +143,6 @@ class TabStore {
     return tab;
   }
 
-  // Change the active tab's line-ending style. Content is transformed by the caller.
   setEol(id, eol, newContent) {
     const tab = this.tabs.find((t) => t.id === id);
     if (!tab) return;
@@ -146,6 +152,22 @@ class TabStore {
       tab.dirty = true;
     }
     this._render();
+  }
+
+  // Manual language override (status bar / menu). langOverride prevents path remap on reload.
+  setLanguage(id, language) {
+    const tab = this.tabs.find((t) => t.id === id);
+    if (!tab) return;
+    tab.language = language || 'plaintext';
+    tab.langOverride = true;
+    this._render();
+  }
+
+  setBookmarks(id, lines) {
+    const tab = this.tabs.find((t) => t.id === id);
+    if (!tab) return;
+    tab.bookmarks = Array.isArray(lines) ? [...new Set(lines.filter((n) => n >= 1))].sort((a, b) => a - b) : [];
+    // Bookmarks are view state — do not mark dirty or re-render the whole tab bar every keystroke.
   }
 
   updateContent(id, content) {
@@ -158,15 +180,25 @@ class TabStore {
     }
   }
 
-  // After a successful save: record path, clear dirty, refresh name + language.
+  // Discard dirty flag without writing (bulk quit Don't Save, reload discard).
+  discardDirty(id) {
+    const tab = this.tabs.find((t) => t.id === id);
+    if (!tab) return;
+    tab.dirty = false;
+  }
+
   markSaved(id, filePath) {
     const tab = this.tabs.find((t) => t.id === id);
     if (!tab) return;
     tab.path = filePath;
     tab.name = basename(filePath);
-    tab.language = languageForPath(filePath);
-    tab.eol = detectEol(tab.content);
+    if (!tab.langOverride) {
+      tab.language = languageForPath(filePath);
+    }
+    // Keep tab.eol as the user's preferred write style. In-memory content is
+    // typically LF (CodeMirror); EOL conversion happens only on disk write.
     tab.dirty = false;
+    tab.truncated = false;
     this._render();
   }
 
@@ -174,7 +206,6 @@ class TabStore {
     return this.tabs.filter((t) => t.dirty);
   }
 
-  // Serialize open tabs to plain data for session persistence.
   serialize() {
     return {
       activeIndex: this.tabs.findIndex((t) => t.id === this.activeId),
@@ -185,21 +216,26 @@ class TabStore {
         language: t.language,
         eol: t.eol,
         dirty: t.dirty,
+        langOverride: !!t.langOverride,
+        bookmarks: Array.isArray(t.bookmarks) ? t.bookmarks : [],
+        truncated: !!t.truncated,
       })),
     };
   }
 
-  // Rebuild tabs from a serialized session. Returns true if any tab was restored.
   restore(session) {
     if (!session || !Array.isArray(session.tabs) || session.tabs.length === 0) return false;
     this.tabs = session.tabs.map((t) => ({
-      id: nextId++,
+      id: this.nextId++,
       path: t.path || null,
       name: t.name || (t.path ? basename(t.path) : 'Untitled'),
       content: t.content || '',
       language: t.language || 'plaintext',
       eol: t.eol || detectEol(t.content || ''),
       dirty: !!t.dirty,
+      langOverride: !!t.langOverride,
+      bookmarks: Array.isArray(t.bookmarks) ? t.bookmarks.filter((n) => n >= 1) : [],
+      truncated: !!t.truncated,
     }));
     const idx =
       typeof session.activeIndex === 'number' && session.activeIndex >= 0 && session.activeIndex < this.tabs.length
@@ -212,7 +248,7 @@ class TabStore {
 }
 
 function basename(p) {
-  return p.split(/[\\/]/).pop();
+  return (p || '').split(/[\\/]/).pop();
 }
 
 if (typeof module !== 'undefined' && module.exports) {

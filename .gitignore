@@ -1,4 +1,5 @@
 node_modules/
 dist/
 renderer/bundle.js
+*.dmg
 .DS_Store

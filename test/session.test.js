@@ -8,7 +8,7 @@
 
 const { test } = require('node:test');
 const assert = require('node:assert');
-const { TabStore } = require('../renderer/tabs.js');
+const { TabStore, basename } = require('../renderer/tabs.js');
 
 // JSON round-trip mirrors what persistSession + readJson do to the payload on disk.
 function roundTrip(value) {
@@ -78,6 +78,25 @@ test('REGRESSION: an array (old wrong shape) is NOT a valid session', () => {
   assert.equal(b.restore([{ path: '/x.js', content: '' }]), false);
 });
 
+test('markSaved updates language based on new file extension', () => {
+  const s = new TabStore(() => {});
+  s.newTab();
+  s.updateContent(s.active.id, 'print("hi")');
+  s.markSaved(s.active.id, '/x/script.py');
+  assert.equal(s.active.language, 'python');
+  assert.equal(s.active.name, 'script.py');
+  assert.equal(s.active.dirty, false);
+});
+
+test('openFile refreshes EOL when re-opening an existing file', () => {
+  const s = new TabStore(() => {});
+  s.openFile('/x/file.txt', 'a\nb\n');
+  assert.equal(s.active.eol, 'LF');
+  s.openFile('/x/file.txt', 'a\r\nb\r\n');
+  assert.equal(s.active.eol, 'CRLF');
+  assert.equal(s.active.content, 'a\r\nb\r\n');
+});
+
 test('activeIndex out of range falls back to first tab', () => {
   const a = new TabStore(() => {});
   a.openFile('/x/one.js', '1\n');
@@ -86,4 +105,40 @@ test('activeIndex out of range falls back to first tab', () => {
   const b = new TabStore(() => {});
   b.restore(roundTrip(ser));
   assert.equal(b.active.path, '/x/one.js');
+});
+
+test('language override is preserved across serialize/restore', () => {
+  const a = new TabStore(() => {});
+  a.openFile('/x/data.txt', '{"a":1}');
+  a.setLanguage(a.active.id, 'json');
+  assert.equal(a.active.langOverride, true);
+  const b = new TabStore(() => {});
+  b.restore(roundTrip(a.serialize()));
+  assert.equal(b.active.language, 'json');
+  assert.equal(b.active.langOverride, true);
+});
+
+test('discardDirty clears dirty without changing content', () => {
+  const s = new TabStore(() => {});
+  s.newTab();
+  s.updateContent(s.active.id, 'x');
+  assert.equal(s.active.dirty, true);
+  s.discardDirty(s.active.id);
+  assert.equal(s.active.dirty, false);
+  assert.equal(s.active.content, 'x');
+});
+
+test('bookmarks round-trip through session', () => {
+  const a = new TabStore(() => {});
+  a.openFile('/x/a.js', '1\n2\n3\n');
+  a.setBookmarks(a.active.id, [1, 3]);
+  const b = new TabStore(() => {});
+  b.restore(roundTrip(a.serialize()));
+  assert.deepEqual(b.active.bookmarks, [1, 3]);
+});
+
+test('basename is defensive with null or missing paths', () => {
+  assert.equal(basename(null), '');
+  assert.equal(basename(undefined), '');
+  assert.equal(basename('/x/y/z.js'), 'z.js');
 });

@@ -1,22 +1,33 @@
 'use strict';
 
-const { app, BrowserWindow, Menu, dialog, ipcMain, shell, screen } = require('electron');
+const { app, BrowserWindow, Menu, dialog, ipcMain, shell, screen, protocol, nativeTheme } = require('electron');
 const fs = require('fs').promises;
 const fsSync = require('fs');
 const path = require('path');
 
 let mainWindow = null;
 
+// Active fs.watch handles for open files, keyed by absolute path.
+const fileWatchers = new Map();
+
+// Paths the app itself is currently writing; watcher events for these are ignored
+// so saving a file does not re-trigger a "changed on disk" prompt.
+const pendingWrites = new Set();
+
+// BrowserWindows that should be allowed to close without running the unsaved-changes flow.
+const forceCloseWindows = new WeakSet();
+
+// Directories allowed for notepad:// local image reads (dirs of open files).
+const allowedReadRoots = new Set();
+
 // True once the user has asked to quit the whole app (Cmd+Q, menu Quit, dock Quit).
-// Distinguishes "quit the app" from "close this window" so the close handler knows
-// whether to let the process terminate after the renderer clears dirty tabs.
 let isQuitting = false;
 
-// ponytail: 50MB read cap. Notepad, not an IDE — bigger files aren't the job.
+// ponytail: 50MB hard cap; large files may open truncated instead of failing.
 const MAX_FILE_BYTES = 50 * 1024 * 1024;
+const TRUNCATE_OPEN_BYTES = 1 * 1024 * 1024; // open first 1MB when over cap
 
 // ---- small JSON persistence in userData -----------------------------------
-// One tiny helper for window-state.json, recent-files.json, session.json.
 function userDataFile(name) {
   return path.join(app.getPath('userData'), name);
 }
@@ -27,9 +38,6 @@ function readJson(name, fallback) {
     return fallback;
   }
 }
-// Returns true on success, false if the write failed. Callers that don't care
-// (recent files, window bounds) can ignore it; the session-save path checks it so
-// the renderer's await reports the real disk outcome instead of a hardcoded true.
 function writeJson(name, data) {
   try {
     fsSync.writeFileSync(userDataFile(name), JSON.stringify(data), 'utf8');
@@ -40,13 +48,10 @@ function writeJson(name, data) {
   }
 }
 
-// Single source of truth for persisting the session to disk (DRY: both the
-// fire-and-forget and the awaitable IPC handlers route through here).
 function persistSession(session) {
   return writeJson('session.json', session || {});
 }
 
-// Recent files list (most-recent first, capped).
 const RECENT_MAX = 10;
 let recentFiles = [];
 
@@ -54,7 +59,7 @@ function addRecent(filePath) {
   if (!filePath) return;
   recentFiles = [filePath, ...recentFiles.filter((p) => p !== filePath)].slice(0, RECENT_MAX);
   writeJson('recent-files.json', recentFiles);
-  buildMenu(); // rebuild so the Open Recent submenu reflects the change
+  buildMenu();
 }
 
 function clearRecent() {
@@ -63,11 +68,9 @@ function clearRecent() {
   buildMenu();
 }
 
-// Return saved window bounds if they exist and are visible on some display.
 function savedBounds() {
   const b = readJson('window-state.json', null);
   if (!b || typeof b.width !== 'number' || typeof b.height !== 'number') return null;
-  // Reject bounds fully outside every display (e.g. a monitor was unplugged).
   const displays = screen.getAllDisplays();
   const onScreen = displays.some((d) => {
     const wa = d.workArea;
@@ -80,7 +83,6 @@ function savedBounds() {
       b.y + b.height > wa.y
     );
   });
-  // If we have size but no valid position, keep size and let the OS place it.
   if (!onScreen) return { width: b.width, height: b.height };
   return b;
 }
@@ -116,34 +118,33 @@ function createWindow() {
 
   mainWindow.loadFile(path.join(__dirname, 'renderer', 'index.html'));
 
-  // Intercept window close so the renderer can prompt for unsaved changes and
-  // persist its session BEFORE the window goes away.
   mainWindow.on('close', (e) => {
-    // Persist final bounds synchronously before we might tear down.
     if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.isFullScreen() && !mainWindow.isMinimized()) {
       writeJson('window-state.json', mainWindow.getBounds());
     }
-    // __forceClose is set once the renderer has finished handling dirty tabs and
-    // saving the session; only then do we allow the window to actually close.
-    if (mainWindow && !mainWindow.__forceClose) {
-      e.preventDefault();
-      mainWindow.webContents.send('menu', 'before-quit');
-    }
+    if (!mainWindow || mainWindow.isDestroyed() || forceCloseWindows.has(mainWindow)) return;
+    // On macOS a plain window close (red button) should not quit the app;
+    // Windows/Linux close the window as part of quitting the app.
+    const isAppQuit = isQuitting || process.platform !== 'darwin';
+    e.preventDefault();
+    mainWindow.webContents.send('menu', 'before-quit', { mode: isAppQuit ? 'quit' : 'close-window' });
   });
 
   mainWindow.on('closed', () => {
     mainWindow = null;
+    syncWatchers([]);
   });
 }
 
 // ---- Menu ----------------------------------------------------------------
 
-function sendMenu(action) {
-  if (mainWindow) mainWindow.webContents.send('menu', action);
+function sendMenu(action, payload) {
+  if (mainWindow) mainWindow.webContents.send('menu', action, payload);
 }
 
 function buildMenu() {
   const isMac = process.platform === 'darwin';
+  const isDev = !app.isPackaged;
 
   const template = [
     ...(isMac
@@ -165,7 +166,14 @@ function buildMenu() {
     {
       label: 'File',
       submenu: [
+        ...(!isMac
+          ? [
+              { label: 'Settings…', accelerator: 'CmdOrCtrl+,', click: () => sendMenu('open-settings') },
+              { type: 'separator' },
+            ]
+          : []),
         { label: 'New Tab', accelerator: 'CmdOrCtrl+N', click: () => sendMenu('new') },
+        { label: 'New from Clipboard', accelerator: 'CmdOrCtrl+Shift+V', click: () => sendMenu('new-from-clipboard') },
         { label: 'Open…', accelerator: 'CmdOrCtrl+O', click: () => openFileDialog() },
         {
           label: 'Open Recent',
@@ -182,13 +190,20 @@ function buildMenu() {
                   { label: 'Clear Menu', click: () => clearRecent() },
                 ],
         },
+        { label: 'Quick Open…', accelerator: 'CmdOrCtrl+P', click: () => sendMenu('quick-open') },
         { label: 'Reopen Closed Tab', accelerator: 'CmdOrCtrl+Shift+N', click: () => sendMenu('reopen-tab') },
         { type: 'separator' },
         { label: 'Save', accelerator: 'CmdOrCtrl+S', click: () => sendMenu('save') },
         { label: 'Save As…', accelerator: 'CmdOrCtrl+Shift+S', click: () => sendMenu('save-as') },
+        { label: 'Save All', accelerator: 'CmdOrCtrl+Alt+S', click: () => sendMenu('save-all') },
         { type: 'separator' },
+        { label: 'Reload from Disk', click: () => sendMenu('reload-from-disk') },
         { label: 'Reveal in Finder', click: () => sendMenu('reveal-in-finder') },
-        { label: 'Print…', accelerator: 'CmdOrCtrl+P', click: () => sendMenu('print') },
+        { label: 'Copy Path', click: () => sendMenu('copy-path') },
+        { label: 'Copy Filename', click: () => sendMenu('copy-filename') },
+        { type: 'separator' },
+        // ⌘P is Quick Open (above). Print uses ⇧⌘P so both stay one keystroke away.
+        { label: 'Print…', accelerator: 'CmdOrCtrl+Shift+P', click: () => sendMenu('print') },
         { label: 'Export to PDF…', click: () => sendMenu('export-pdf') },
         { type: 'separator' },
         { label: 'Close Tab', accelerator: 'CmdOrCtrl+W', click: () => sendMenu('close-tab') },
@@ -206,10 +221,23 @@ function buildMenu() {
         { role: 'selectAll' },
         { type: 'separator' },
         { label: 'Find', accelerator: 'CmdOrCtrl+F', click: () => sendMenu('find') },
+        { label: 'Find Next', accelerator: 'CmdOrCtrl+G', click: () => sendMenu('find-next') },
+        { label: 'Find Previous', accelerator: 'CmdOrCtrl+Shift+G', click: () => sendMenu('find-prev') },
         { label: 'Find and Replace', accelerator: 'CmdOrCtrl+Alt+F', click: () => sendMenu('replace') },
         { type: 'separator' },
-        { label: 'Go to Line…', accelerator: 'CmdOrCtrl+G', click: () => sendMenu('goto-line') },
+        { label: 'Go to Line…', accelerator: 'Control+G', click: () => sendMenu('goto-line') },
+        { label: 'Toggle Bookmark', accelerator: 'F2', click: () => sendMenu('toggle-bookmark') },
+        { label: 'Next Bookmark', accelerator: 'CmdOrCtrl+F2', click: () => sendMenu('next-bookmark') },
+        { label: 'Previous Bookmark', accelerator: 'Shift+F2', click: () => sendMenu('prev-bookmark') },
+        { type: 'separator' },
         { label: 'Toggle Comment', accelerator: 'CmdOrCtrl+/', click: () => sendMenu('toggle-comment') },
+        { type: 'separator' },
+        { label: 'UPPERCASE', click: () => sendMenu('case-upper') },
+        { label: 'lowercase', click: () => sendMenu('case-lower') },
+        { label: 'Title Case', click: () => sendMenu('case-title') },
+        { label: 'iNVERT cASE', click: () => sendMenu('case-invert') },
+        { type: 'separator' },
+        { label: 'Format JSON', click: () => sendMenu('format-json') },
         { type: 'separator' },
         { label: 'Duplicate Line', accelerator: 'Shift+Alt+Down', click: () => sendMenu('dup-line') },
         { label: 'Move Line Up', accelerator: 'Alt+Up', click: () => sendMenu('move-line-up') },
@@ -224,6 +252,12 @@ function buildMenu() {
             { label: 'Convert to CRLF (Windows)', click: () => sendMenu('eol-crlf') },
           ],
         },
+        {
+          label: 'Encoding',
+          submenu: [
+            { label: 'UTF-8', type: 'checkbox', checked: true, enabled: false },
+          ],
+        },
       ],
     },
     {
@@ -232,13 +266,30 @@ function buildMenu() {
         { label: 'Toggle Theme', accelerator: 'CmdOrCtrl+Shift+T', click: () => sendMenu('toggle-theme') },
         { label: 'Toggle Word Wrap', accelerator: 'CmdOrCtrl+Alt+W', click: () => sendMenu('toggle-word-wrap') },
         { label: 'Toggle Markdown Preview', accelerator: 'CmdOrCtrl+Shift+M', click: () => sendMenu('toggle-preview') },
+        { label: 'Toggle Split View', accelerator: 'CmdOrCtrl+\\', click: () => sendMenu('toggle-split') },
+        { type: 'separator' },
+        {
+          label: 'Indentation',
+          submenu: [
+            { label: 'Indent Using Spaces', click: () => sendMenu('indent-type', 'spaces') },
+            { label: 'Indent Using Tabs', click: () => sendMenu('indent-type', 'tabs') },
+            { type: 'separator' },
+            { label: 'Width: 2', click: () => sendMenu('indent-width', 2) },
+            { label: 'Width: 4', click: () => sendMenu('indent-width', 4) },
+            { label: 'Width: 8', click: () => sendMenu('indent-width', 8) },
+          ],
+        },
         { type: 'separator' },
         { label: 'Zoom In', accelerator: 'CmdOrCtrl+Plus', click: () => sendMenu('zoom-in') },
         { label: 'Zoom Out', accelerator: 'CmdOrCtrl+-', click: () => sendMenu('zoom-out') },
         { label: 'Reset Zoom', accelerator: 'CmdOrCtrl+0', click: () => sendMenu('zoom-reset') },
-        { type: 'separator' },
-        { role: 'reload' },
-        { role: 'toggleDevTools' },
+        ...(isDev
+          ? [
+              { type: 'separator' },
+              { role: 'reload' },
+              { role: 'toggleDevTools' },
+            ]
+          : []),
         { type: 'separator' },
         { role: 'togglefullscreen' },
       ],
@@ -280,21 +331,125 @@ async function readAndSend(filePath) {
   try {
     const stat = await fs.stat(filePath);
     if (stat.size > MAX_FILE_BYTES) {
-      dialog.showErrorBox('File too large', `${path.basename(filePath)} exceeds the ${Math.round(MAX_FILE_BYTES / 1024 / 1024)} MB limit.`);
+      const mb = Math.round(MAX_FILE_BYTES / 1024 / 1024);
+      const { response } = await dialog.showMessageBox(mainWindow, {
+        type: 'warning',
+        buttons: [`Open first ${Math.round(TRUNCATE_OPEN_BYTES / 1024 / 1024)} MB`, 'Cancel'],
+        defaultId: 0,
+        cancelId: 1,
+        message: `${path.basename(filePath)} is larger than ${mb} MB`,
+        detail: 'Opening the whole file may use a lot of memory. You can open a truncated prefix instead (read-only until you Save As).',
+      });
+      if (response !== 0) return;
+      const fh = await fs.open(filePath, 'r');
+      try {
+        const buf = Buffer.alloc(TRUNCATE_OPEN_BYTES);
+        const { bytesRead } = await fh.read(buf, 0, TRUNCATE_OPEN_BYTES, 0);
+        const content = buf.slice(0, bytesRead).toString('utf8');
+        if (mainWindow) {
+          mainWindow.webContents.send('file-opened', {
+            path: filePath,
+            content,
+            truncated: true,
+          });
+        }
+        addRecent(filePath);
+      } finally {
+        await fh.close();
+      }
       return;
     }
     const content = await fs.readFile(filePath, 'utf8');
-    if (mainWindow) mainWindow.webContents.send('file-opened', { path: filePath, content });
+    if (mainWindow) mainWindow.webContents.send('file-opened', { path: filePath, content, truncated: false });
     addRecent(filePath);
   } catch (err) {
     dialog.showErrorBox('Could not open file', `${filePath}\n\n${err.message}`);
   }
 }
 
-// Renderer asks main to save. Returns the path written (for Save As), or null on cancel/error.
-ipcMain.handle('save-file', async (_evt, { path: filePath, content }) => {
+function isPathUnderRoot(root, candidate) {
+  const rel = path.relative(root, candidate);
+  return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+}
+
+function pathIsAllowed(filePath) {
+  const resolved = path.resolve(filePath);
+  for (const root of allowedReadRoots) {
+    if (isPathUnderRoot(root, resolved)) return true;
+  }
+  return false;
+}
+
+function syncWatchers(paths) {
+  const wanted = new Set((paths || []).filter(Boolean));
+  allowedReadRoots.clear();
+  for (const p of wanted) {
+    try {
+      allowedReadRoots.add(path.dirname(path.resolve(p)));
+    } catch {
+      /* ignore */
+    }
+  }
+  for (const [p, watcher] of fileWatchers) {
+    if (!wanted.has(p)) {
+      watcher.close();
+      fileWatchers.delete(p);
+    }
+  }
+  for (const p of wanted) {
+    if (fileWatchers.has(p)) continue;
+    try {
+      const watcher = fsSync.watch(p, () => {
+        if (pendingWrites.has(p)) return;
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.webContents.send('file-changed', p);
+        }
+      });
+      fileWatchers.set(p, watcher);
+    } catch (err) {
+      console.error('watch failed for', p, err);
+    }
+  }
+}
+ipcMain.on('watch-files', (_evt, paths) => syncWatchers(paths));
+
+ipcMain.handle('read-file', async (_evt, filePath) => {
   try {
-    let target = filePath;
+    const stat = await fs.stat(filePath);
+    if (stat.size > MAX_FILE_BYTES) {
+      return {
+        error: null,
+        truncated: true,
+        content: null,
+        tooLarge: true,
+        size: stat.size,
+      };
+    }
+    const content = await fs.readFile(filePath, 'utf8');
+    return { content, truncated: false };
+  } catch (err) {
+    return { error: err.message };
+  }
+});
+
+ipcMain.handle('read-file-truncated', async (_evt, filePath) => {
+  try {
+    const fh = await fs.open(filePath, 'r');
+    try {
+      const buf = Buffer.alloc(TRUNCATE_OPEN_BYTES);
+      const { bytesRead } = await fh.read(buf, 0, TRUNCATE_OPEN_BYTES, 0);
+      return { content: buf.slice(0, bytesRead).toString('utf8'), truncated: true };
+    } finally {
+      await fh.close();
+    }
+  } catch (err) {
+    return { error: err.message };
+  }
+});
+
+ipcMain.handle('save-file', async (_evt, { path: filePath, content }) => {
+  let target = filePath;
+  try {
     if (!target) {
       const { canceled, filePath: chosen } = await dialog.showSaveDialog(mainWindow, {
         title: 'Save',
@@ -302,33 +457,39 @@ ipcMain.handle('save-file', async (_evt, { path: filePath, content }) => {
       if (canceled || !chosen) return { path: null, canceled: true };
       target = chosen;
     }
+    pendingWrites.add(target);
     await fs.writeFile(target, content, 'utf8');
     addRecent(target);
     return { path: target, canceled: false };
   } catch (err) {
     dialog.showErrorBox('Could not save file', err.message);
     return { path: null, error: err.message };
+  } finally {
+    setTimeout(() => pendingWrites.delete(target), 300);
   }
 });
 
-// Explicit Save As: always prompt.
 ipcMain.handle('save-file-as', async (_evt, { content, defaultPath }) => {
+  let chosen;
   try {
-    const { canceled, filePath: chosen } = await dialog.showSaveDialog(mainWindow, {
+    const { canceled, filePath: picked } = await dialog.showSaveDialog(mainWindow, {
       title: 'Save As',
       defaultPath: defaultPath || undefined,
     });
-    if (canceled || !chosen) return { path: null, canceled: true };
+    if (canceled || !picked) return { path: null, canceled: true };
+    chosen = picked;
+    pendingWrites.add(chosen);
     await fs.writeFile(chosen, content, 'utf8');
     addRecent(chosen);
     return { path: chosen, canceled: false };
   } catch (err) {
     dialog.showErrorBox('Could not save file', err.message);
     return { path: null, error: err.message };
+  } finally {
+    if (chosen) setTimeout(() => pendingWrites.delete(chosen), 300);
   }
 });
 
-// Renderer-driven confirm for unsaved changes.
 ipcMain.handle('confirm-unsaved', async (_evt, { name }) => {
   const { response } = await dialog.showMessageBox(mainWindow, {
     type: 'warning',
@@ -338,40 +499,58 @@ ipcMain.handle('confirm-unsaved', async (_evt, { name }) => {
     message: `Do you want to save the changes you made to ${name || 'this document'}?`,
     detail: "Your changes will be lost if you don't save them.",
   });
-  return response; // 0 Save, 1 Don't Save, 2 Cancel
+  return response;
 });
 
-// Session persistence: renderer sends its open-tab snapshot; we store it.
-// Fire-and-forget — used during normal editing (debounced).
+ipcMain.handle('confirm-unsaved-all', async (_evt, { count, names }) => {
+  const list = (names || []).slice(0, 5).join('\n');
+  const more = count > 5 ? `\n…and ${count - 5} more` : '';
+  const { response } = await dialog.showMessageBox(mainWindow, {
+    type: 'warning',
+    buttons: ['Save All', "Don't Save", 'Cancel'],
+    defaultId: 0,
+    cancelId: 2,
+    message: `You have ${count} unsaved document${count === 1 ? '' : 's'}.`,
+    detail: list + more,
+  });
+  return response;
+});
+
+// 0 = Reload from disk, 1 = Keep my edits
+ipcMain.handle('confirm-file-changed', async (_evt, { name }) => {
+  const { response } = await dialog.showMessageBox(mainWindow, {
+    type: 'warning',
+    buttons: ['Reload from Disk', 'Keep My Edits'],
+    defaultId: 1,
+    cancelId: 1,
+    message: `${name || 'This file'} has changed on disk`,
+    detail: 'You have unsaved changes in this tab. Reload discards your local edits.',
+  });
+  return response;
+});
+
 ipcMain.on('save-session', (_evt, session) => {
   persistSession(session);
 });
 
-// Awaitable variant used on the quit path. Both handlers write synchronously on the
-// main side; the difference is IPC delivery: send() is fire-and-forget (the renderer
-// may exit before the message is drained) whereas invoke() lets the renderer await
-// delivery, so the write is guaranteed to have run before the process terminates.
-// Returns the REAL disk outcome so the renderer can react to a failed write.
 ipcMain.handle('save-session-await', (_evt, session) => {
-  return persistSession(session); // true on success, false if the write failed
+  return persistSession(session);
 });
 
-// Reveal a file in Finder.
+ipcMain.handle('get-recent-files', () => recentFiles.slice());
+
 ipcMain.on('reveal-in-finder', (_evt, filePath) => {
   if (filePath) shell.showItemInFolder(filePath);
 });
 
-// Open a file path (e.g. from a drag-and-drop onto the window).
 ipcMain.on('open-path', (_evt, filePath) => {
   if (filePath) readAndSend(filePath);
 });
 
-// Print the current window contents (native print dialog).
 ipcMain.on('print', () => {
   if (mainWindow) mainWindow.webContents.print({ silent: false, printBackground: true });
 });
 
-// Export the current window contents to a user-chosen PDF file.
 ipcMain.handle('export-pdf', async (_evt, { defaultName }) => {
   if (!mainWindow) return { ok: false };
   const { canceled, filePath } = await dialog.showSaveDialog(mainWindow, {
@@ -390,28 +569,34 @@ ipcMain.handle('export-pdf', async (_evt, { defaultName }) => {
   }
 });
 
-// Renderer signals it's safe to actually quit (dirty tabs handled, session saved).
-// We mark the window force-closable and call app.quit() so the PROCESS terminates —
-// on macOS closing the window alone does not quit the app (window-all-closed is a
-// no-op there), which is the bug this fixes.
+ipcMain.on('quit-cancelled', () => {
+  isQuitting = false;
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    forceCloseWindows.delete(mainWindow);
+  }
+});
+
 ipcMain.on('do-quit', () => {
   isQuitting = true;
   if (mainWindow && !mainWindow.isDestroyed()) {
-    mainWindow.__forceClose = true;
+    forceCloseWindows.add(mainWindow);
   }
   app.quit();
-  // Defense-in-depth: if app.quit() is somehow aborted (a future listener vetoes,
-  // or the OS keeps the window), don't leave __forceClose permanently armed — that
-  // would let a later manual window close bypass the unsaved-changes prompt.
   setTimeout(() => {
     if (mainWindow && !mainWindow.isDestroyed()) {
-      mainWindow.__forceClose = false;
+      forceCloseWindows.delete(mainWindow);
       isQuitting = false;
     }
   }, 1000);
 });
 
-// Open a file that was double-clicked in Finder (macOS).
+ipcMain.on('close-window', () => {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    forceCloseWindows.add(mainWindow);
+    mainWindow.close();
+  }
+});
+
 const pendingOpenFiles = [];
 app.on('open-file', (event, filePath) => {
   event.preventDefault();
@@ -426,18 +611,51 @@ app.on('open-file', (event, filePath) => {
 
 app.whenReady().then(() => {
   recentFiles = readJson('recent-files.json', []);
-  // Session is the object shape produced by TabStore.serialize(): { activeIndex, tabs }.
-  // Default to an empty object; the renderer's restore() treats a missing/empty tabs
-  // array as "nothing to restore" and opens a blank tab instead.
   const session = readJson('session.json', {});
+
+  // Custom protocol for Markdown local images. Path must be under an allowed root
+  // (directory of an open file) so previews cannot read arbitrary filesystem paths.
+  protocol.handle('notepad', async (request) => {
+    try {
+      const url = new URL(request.url);
+      let filePath = url.searchParams.get('path');
+      if (!filePath) {
+        // Backward-compatible: notepad://encodedPath
+        filePath = decodeURIComponent(url.pathname || '');
+      } else {
+        filePath = decodeURIComponent(filePath);
+      }
+      if (!filePath || filePath.includes('\0')) {
+        return new Response('Forbidden', { status: 403 });
+      }
+      const resolved = path.resolve(filePath);
+      if (!pathIsAllowed(resolved)) {
+        console.error('notepad protocol denied:', resolved);
+        return new Response('Forbidden', { status: 403 });
+      }
+      const data = await fs.readFile(resolved);
+      return new Response(data);
+    } catch (err) {
+      console.error('notepad protocol error:', err);
+      return new Response('Not found', { status: 404 });
+    }
+  });
+
   buildMenu();
   createWindow();
 
   mainWindow.webContents.once('did-finish-load', () => {
-    // Hand the persisted session to the renderer; restore() decides whether to
-    // reopen tabs or fall back to a single blank Untitled tab.
     mainWindow.webContents.send('restore-session', session && typeof session === 'object' ? session : {});
     for (const f of pendingOpenFiles.splice(0)) readAndSend(f);
+  });
+
+  // System theme changes — notify renderer so "System" mode can follow.
+  nativeTheme.on('updated', () => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('native-theme-updated', {
+        shouldUseDarkColors: nativeTheme.shouldUseDarkColors,
+      });
+    }
   });
 
   app.on('activate', () => {
@@ -445,17 +663,10 @@ app.whenReady().then(() => {
   });
 });
 
-// Any app-level quit request (Cmd+Q, menu Quit, dock → Quit) sets the intent flag.
-// The window's close handler still vetoes ONCE so the renderer can handle dirty tabs
-// and persist the session; the renderer then calls do-quit, which re-runs app.quit()
-// with __forceClose set, and this time the close is allowed through.
 app.on('before-quit', () => {
   isQuitting = true;
 });
 
 app.on('window-all-closed', () => {
-  // If the user actually asked to quit, honor it on every platform. On macOS, apps
-  // normally stay alive when their window closes — but here closing the window IS the
-  // quit gesture (single-window notepad), so quit when that was the intent.
   if (process.platform !== 'darwin' || isQuitting) app.quit();
 });

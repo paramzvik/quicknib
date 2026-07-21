@@ -49,7 +49,6 @@ body {
   border-bottom: 1px solid var(--border);
   overflow-x: auto;
   overflow-y: hidden;
-  /* Leave room for macOS traffic-light buttons in frameless-ish layouts. */
   padding-left: 4px;
   -webkit-app-region: drag;
 }
@@ -103,7 +102,7 @@ body {
   color: var(--fg);
 }
 
-/* ---- editor + preview split ---- */
+/* ---- editor + preview + split ---- */
 #main {
   flex: 1;
   display: flex;
@@ -111,11 +110,58 @@ body {
   overflow: hidden;
 }
 
-#editor {
+#editor-pane {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+
+#editor,
+#editor-split {
   flex: 1;
   overflow: hidden;
   min-height: 0;
   min-width: 0;
+}
+
+#split-pane {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  border-left: 1px solid var(--border);
+  overflow: hidden;
+}
+
+#split-pane.hidden {
+  display: none;
+}
+
+#split-header {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 10px;
+  background: var(--bg-alt);
+  border-bottom: 1px solid var(--border);
+  font-size: 12px;
+  color: var(--fg-dim);
+}
+
+#split-tab-select {
+  flex: 1;
+  min-width: 0;
+  background: var(--bg);
+  color: var(--fg);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 2px 6px;
+  font-size: 12px;
 }
 
 #preview {
@@ -134,10 +180,12 @@ body {
   display: none;
 }
 
-/* when preview is visible, editor takes half the width */
-#preview:not(.hidden) ~ #editor,
-#main:has(#preview:not(.hidden)) #editor {
+#main:has(#preview:not(.hidden)) #editor-pane {
   flex: 0 0 50%;
+}
+
+#main:has(#split-pane:not(.hidden)) #editor-pane {
+  flex: 1;
 }
 
 #preview h1, #preview h2, #preview h3, #preview h4 { margin: 0.6em 0 0.3em; line-height: 1.25; }
@@ -170,7 +218,6 @@ body {
 #preview a { color: var(--accent); }
 #preview img { max-width: 100%; }
 
-/* GFM tables */
 #preview table {
   border-collapse: collapse;
   margin: 0.8em 0;
@@ -191,7 +238,6 @@ body {
   background: rgba(128, 128, 128, 0.06);
 }
 
-/* task-list checkboxes */
 #preview ul.contains-task-list {
   list-style: none;
   padding-left: 0.6em;
@@ -204,11 +250,8 @@ body {
   accent-color: var(--accent);
 }
 
-/* nested list spacing */
 #preview li > ul, #preview li > ol { margin: 0.2em 0; }
 
-/* highlight.js token colors — inline theme (CSP blocks external stylesheets),
-   tuned to read well on both light and dark preview backgrounds. */
 #preview .hljs { display: block; overflow-x: auto; }
 #preview .hljs-comment, #preview .hljs-quote { color: #7a7a7a; font-style: italic; }
 #preview .hljs-keyword, #preview .hljs-selector-tag, #preview .hljs-literal,
@@ -231,13 +274,14 @@ body {
 
 /* ---- print: show only the document, drop app chrome ---- */
 @media print {
-  #tab-bar, #status-bar, .cm-gutters, .cm-panels { display: none !important; }
-  html, body, #main, #editor { height: auto !important; overflow: visible !important; }
+  #tab-bar, #status-bar, .cm-gutters, .cm-panels,
+  #split-pane, #settings-overlay, #quick-open-overlay,
+  #tab-context-menu, #lang-menu, #split-header { display: none !important; }
+  html, body, #main, #editor-pane, #editor { height: auto !important; overflow: visible !important; }
   .cm-editor, .cm-scroller { height: auto !important; overflow: visible !important; }
   .cm-content { white-space: pre-wrap !important; }
-  /* If markdown preview is open, print the rendered preview instead of the editor. */
-  #preview:not(.hidden) { border: none; padding: 0; }
-  #preview:not(.hidden) ~ #editor, #main:has(#preview:not(.hidden)) #editor { display: none; }
+  #preview:not(.hidden) { border: none; padding: 0; display: block !important; }
+  #main:has(#preview:not(.hidden)) #editor-pane { display: none; }
   body { background: #fff; color: #000; }
 }
 
@@ -273,6 +317,17 @@ body {
 
 #status-lang {
   margin-left: auto;
+  cursor: pointer;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+#status-lang:hover {
+  opacity: 0.9;
+}
+
+#status-extra {
+  opacity: 0.9;
 }
 
 /* ---- tab drag-to-reorder states ---- */
@@ -284,8 +339,56 @@ body {
   box-shadow: inset 2px 0 0 var(--accent);
 }
 
+/* ---- floating menus ---- */
+#tab-context-menu,
+#lang-menu {
+  position: fixed;
+  z-index: 1001;
+  min-width: 180px;
+  max-height: 320px;
+  overflow-y: auto;
+  background: var(--bg-alt);
+  color: var(--fg);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
+  padding: 6px 0;
+  font-size: 13px;
+}
+
+#tab-context-menu.hidden,
+#lang-menu.hidden {
+  display: none;
+}
+
+#tab-context-menu .ctx-item,
+#lang-menu .ctx-item {
+  padding: 6px 14px;
+  cursor: pointer;
+  user-select: none;
+}
+
+#tab-context-menu .ctx-item:hover,
+#lang-menu .ctx-item:hover,
+#lang-menu .ctx-item.active {
+  background: var(--accent);
+  color: #fff;
+}
+
+#tab-context-menu .ctx-sep {
+  height: 1px;
+  margin: 6px 0;
+  background: var(--border);
+}
+
+#tab-context-menu .ctx-disabled {
+  opacity: 0.4;
+  pointer-events: none;
+}
+
 /* ---- settings modal ---- */
-#settings-overlay {
+#settings-overlay,
+#quick-open-overlay {
   position: fixed;
   inset: 0;
   background: rgba(0, 0, 0, 0.45);
@@ -296,7 +399,8 @@ body {
   z-index: 1000;
 }
 
-#settings-overlay.hidden {
+#settings-overlay.hidden,
+#quick-open-overlay.hidden {
   display: none;
 }
 
@@ -393,4 +497,65 @@ body {
   width: 18px;
   height: 18px;
   accent-color: var(--accent);
+}
+
+/* ---- quick open ---- */
+#quick-open-panel {
+  width: 520px;
+  max-width: 92vw;
+  background: var(--bg-alt);
+  color: var(--fg);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  box-shadow: 0 16px 48px rgba(0, 0, 0, 0.45);
+  overflow: hidden;
+}
+
+#quick-open-input {
+  width: 100%;
+  border: none;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--fg);
+  padding: 14px 16px;
+  font-size: 15px;
+  outline: none;
+}
+
+#quick-open-list {
+  max-height: 320px;
+  overflow-y: auto;
+}
+
+.qo-item {
+  padding: 10px 16px;
+  cursor: pointer;
+  border-bottom: 1px solid transparent;
+}
+
+.qo-item:hover,
+.qo-item.selected {
+  background: var(--accent);
+  color: #fff;
+}
+
+.qo-item .qo-name {
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.qo-item .qo-path {
+  font-size: 11px;
+  opacity: 0.8;
+  margin-top: 2px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.qo-empty {
+  padding: 16px;
+  color: var(--fg-dim);
+  font-size: 13px;
+  text-align: center;
 }

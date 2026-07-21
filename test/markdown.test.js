@@ -63,6 +63,23 @@ test('renders safe links, neutralizes javascript: urls', () => {
   assert.doesNotMatch(evil, /href="javascript:/);
 });
 
+test('SECURITY: protocol-relative links are neutralized', () => {
+  const html = renderMarkdown('[x](//evil.com)');
+  assert.doesNotMatch(html, /href="\/\/evil\.com"/);
+});
+
+test('external links open in a new tab with safe rel', () => {
+  const html = renderMarkdown('[site](https://example.com)');
+  assert.match(html, /target="_blank"/);
+  assert.match(html, /rel="noreferrer noopener"/);
+});
+
+test('relative links stay in the preview window', () => {
+  const html = renderMarkdown('[doc](./doc.md)');
+  assert.match(html, /href="\.\/doc\.md"/);
+  assert.doesNotMatch(html, /target="_blank"/);
+});
+
 test('renders blockquote and hr', () => {
   assert.match(renderMarkdown('> quoted'), /<blockquote>[\s\S]*quoted[\s\S]*<\/blockquote>/);
   assert.match(renderMarkdown('---'), /<hr\s*\/?>/);
@@ -93,4 +110,30 @@ test('paragraphs wrap plain text', () => {
 
 test('linkify turns a bare URL into a link', () => {
   assert.match(renderMarkdown('see https://example.com now'), /<a[^>]*href="https:\/\/example\.com"/);
+});
+
+test('rewrites local image srcs to notepad:// protocol when filePath is given', () => {
+  const html = renderMarkdown('![alt](./image.png)', { filePath: '/Users/me/notes/doc.md' });
+  assert.match(html, /src="notepad:\/\/local\?path=/);
+  assert.match(html, /%2FUsers%2Fme%2Fnotes%2Fimage\.png/);
+});
+
+test('leaves remote image srcs unchanged', () => {
+  const html = renderMarkdown('![alt](https://example.com/image.png)', { filePath: '/Users/me/notes/doc.md' });
+  assert.match(html, /src="https:\/\/example\.com\/image\.png"/);
+});
+
+test('SECURITY: blocks local images that escape the markdown directory', () => {
+  const { resolveSafeLocalImage } = require('../renderer/markdown.js');
+  assert.equal(resolveSafeLocalImage('/Users/me/notes/doc.md', '/etc/passwd'), null);
+  assert.equal(resolveSafeLocalImage('/Users/me/notes/doc.md', '../../etc/passwd'), null);
+  assert.equal(resolveSafeLocalImage('/Users/me/notes/doc.md', './ok.png'), '/Users/me/notes/ok.png');
+  // Escaped absolute path under the same tree is allowed.
+  assert.equal(resolveSafeLocalImage('/Users/me/notes/doc.md', '/Users/me/notes/img/a.png'), '/Users/me/notes/img/a.png');
+});
+
+test('SECURITY: escaped image src is emptied in rendered HTML', () => {
+  const html = renderMarkdown('![x](/etc/passwd)', { filePath: '/Users/me/notes/doc.md' });
+  assert.doesNotMatch(html, /etc\/passwd/);
+  assert.match(html, /src=""/);
 });

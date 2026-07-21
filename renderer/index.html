@@ -2,22 +2,35 @@
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
-  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:;" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: notepad:;" />
   <title>Notepad</title>
   <link rel="stylesheet" href="styles.css" />
 </head>
 <body>
   <div id="tab-bar"></div>
   <div id="main">
-    <div id="editor"></div>
+    <div id="editor-pane">
+      <div id="editor"></div>
+    </div>
+    <div id="split-pane" class="hidden">
+      <div id="split-header">
+        <label for="split-tab-select">Split:</label>
+        <select id="split-tab-select"></select>
+      </div>
+      <div id="editor-split"></div>
+    </div>
     <div id="preview" class="hidden"></div>
   </div>
   <div id="status-bar">
     <span id="status-pos"></span>
     <span id="status-eol"></span>
-    <span id="status-lang"></span>
+    <span id="status-lang" title="Click to change language"></span>
     <span id="status-chars"></span>
+    <span id="status-extra"></span>
   </div>
+
+  <div id="tab-context-menu" class="hidden"></div>
+  <div id="lang-menu" class="hidden"></div>
 
   <div id="settings-overlay" class="hidden">
     <div id="settings-panel" role="dialog" aria-label="Settings">
@@ -29,6 +42,7 @@
         <div class="settings-row">
           <label for="set-theme">Theme</label>
           <select id="set-theme">
+            <option value="system">System</option>
             <option value="dark">Dark</option>
             <option value="light">Light</option>
           </select>
@@ -63,7 +77,18 @@
           <label for="set-trim">Trim trailing whitespace on save</label>
           <input id="set-trim" type="checkbox" />
         </div>
+        <div class="settings-row">
+          <label for="set-restore">Restore last session on launch</label>
+          <input id="set-restore" type="checkbox" />
+        </div>
       </div>
+    </div>
+  </div>
+
+  <div id="quick-open-overlay" class="hidden">
+    <div id="quick-open-panel" role="dialog" aria-label="Quick Open">
+      <input id="quick-open-input" type="text" placeholder="Open tab or recent file…" autocomplete="off" spellcheck="false" />
+      <div id="quick-open-list"></div>
     </div>
   </div>
 

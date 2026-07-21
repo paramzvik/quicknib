@@ -2,7 +2,17 @@
 
 const { test } = require('node:test');
 const assert = require('node:assert');
-const { convertLineEndings, trimTrailingWhitespace, textStats } = require('../renderer/textops.js');
+const {
+  convertLineEndings,
+  trimTrailingWhitespace,
+  textStats,
+  toUpperCase,
+  toLowerCase,
+  toTitleCase,
+  invertCase,
+  formatJson,
+  contentForDisk,
+} = require('../renderer/textops.js');
 
 test('convert LF to CRLF', () => {
   assert.equal(convertLineEndings('a\nb\nc', 'CRLF'), 'a\r\nb\r\nc');
@@ -55,4 +65,43 @@ test('textStats on empty is 0 chars, 0 words, 1 line', () => {
 
 test('textStats counts words separated by any whitespace', () => {
   assert.deepEqual(textStats('  spaced   out\twords  '), { chars: 22, words: 3, lines: 1 });
+});
+
+test('toUpperCase / toLowerCase', () => {
+  assert.equal(toUpperCase('Hello World'), 'HELLO WORLD');
+  assert.equal(toLowerCase('Hello World'), 'hello world');
+  assert.equal(toUpperCase(''), '');
+});
+
+test('toTitleCase capitalizes words', () => {
+  assert.equal(toTitleCase('hello world'), 'Hello World');
+  assert.equal(toTitleCase('hello-world next'), 'Hello-world Next');
+});
+
+test('toTitleCase keeps short ALL-CAPS acronyms', () => {
+  assert.equal(toTitleCase('use JSON and HTML'), 'Use JSON And HTML');
+});
+
+test('invertCase flips letter case', () => {
+  assert.equal(invertCase('Hello'), 'hELLO');
+  assert.equal(invertCase('aBc 123'), 'AbC 123');
+});
+
+test('formatJson pretty-prints valid JSON', () => {
+  const res = formatJson('{"a":1,"b":[2,3]}');
+  assert.equal(res.ok, true);
+  assert.equal(res.text, '{\n  "a": 1,\n  "b": [\n    2,\n    3\n  ]\n}\n');
+  assert.equal(res.error, null);
+});
+
+test('formatJson fails on invalid JSON', () => {
+  const res = formatJson('{nope');
+  assert.equal(res.ok, false);
+  assert.equal(res.text, '{nope');
+  assert.ok(res.error);
+});
+
+test('contentForDisk trims and converts EOL', () => {
+  assert.equal(contentForDisk('a  \nb\t\n', { eol: 'CRLF', trim: true }), 'a\r\nb\r\n');
+  assert.equal(contentForDisk('a\r\nb\r\n', { eol: 'LF', trim: false }), 'a\nb\n');
 });

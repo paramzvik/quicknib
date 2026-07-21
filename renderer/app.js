@@ -2,68 +2,179 @@
 
 const { Editor } = require('./editor.js');
 const { TabStore } = require('./tabs.js');
-const { displayName } = require('./languages.js');
-const { renderMarkdown } = require('./markdown.js');
-const { convertLineEndings, trimTrailingWhitespace, textStats } = require('./textops.js');
+const { displayName, LANGUAGES } = require('./languages.js');
+const { renderMarkdown, escapeHtml } = require('./markdown.js');
+const {
+  convertLineEndings,
+  trimTrailingWhitespace,
+  textStats,
+  toUpperCase,
+  toLowerCase,
+  toTitleCase,
+  invertCase,
+  formatJson,
+  contentForDisk,
+} = require('./textops.js');
 
 // ---- persisted view prefs ----
 const PREFS_KEY = 'notepad.prefs';
-const DEFAULT_PREFS = { dark: true, fontSize: 14, wordWrap: false, indent: { type: 'spaces', width: 2 }, trimOnSave: false };
+const DEFAULT_PREFS = {
+  themeMode: 'system', // 'system' | 'dark' | 'light'
+  fontSize: 14,
+  wordWrap: false,
+  indent: { type: 'spaces', width: 2 },
+  trimOnSave: false,
+  restoreSession: true,
+};
+
 function loadPrefs() {
   try {
     const saved = JSON.parse(localStorage.getItem(PREFS_KEY) || '{}');
-    return { ...DEFAULT_PREFS, ...saved, indent: { ...DEFAULT_PREFS.indent, ...(saved.indent || {}) } };
+    // Migrate legacy { dark: bool } → themeMode
+    let themeMode = saved.themeMode;
+    if (!themeMode) {
+      if (typeof saved.dark === 'boolean') themeMode = saved.dark ? 'dark' : 'light';
+      else themeMode = DEFAULT_PREFS.themeMode;
+    }
+    return {
+      ...DEFAULT_PREFS,
+      ...saved,
+      themeMode,
+      indent: { ...DEFAULT_PREFS.indent, ...(saved.indent || {}) },
+    };
   } catch {
     return { ...DEFAULT_PREFS };
   }
 }
 function savePrefs(p) {
-  try { localStorage.setItem(PREFS_KEY, JSON.stringify(p)); } catch { /* ignore */ }
+  try {
+    localStorage.setItem(PREFS_KEY, JSON.stringify(p));
+  } catch {
+    /* ignore */
+  }
 }
 
 const prefs = loadPrefs();
 const FONT_MIN = 8;
 const FONT_MAX = 40;
 
+function systemPrefersDark() {
+  return window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
+}
+
+function resolveDark(mode) {
+  if (mode === 'dark') return true;
+  if (mode === 'light') return false;
+  return systemPrefersDark();
+}
+
 // ---- DOM refs ----
 const tabBar = document.getElementById('tab-bar');
 const editorHost = document.getElementById('editor');
+const editorSplitHost = document.getElementById('editor-split');
+const splitPane = document.getElementById('split-pane');
+const splitTabSelect = document.getElementById('split-tab-select');
 const previewEl = document.getElementById('preview');
 const statusPos = document.getElementById('status-pos');
 const statusEol = document.getElementById('status-eol');
 const statusLang = document.getElementById('status-lang');
 const statusChars = document.getElementById('status-chars');
+const statusExtra = document.getElementById('status-extra');
+const tabContextMenu = document.getElementById('tab-context-menu');
+const langMenu = document.getElementById('lang-menu');
 
-document.documentElement.dataset.theme = prefs.dark ? 'dark' : 'light';
+let isDark = resolveDark(prefs.themeMode);
+document.documentElement.dataset.theme = isDark ? 'dark' : 'light';
+
+// Per-tab editor view state (must be declared before any Editor callbacks).
+let displayedTabId = null;
+let displayedLanguage = null;
+let displayedContent = '';
+const editorState = new Map();
+let draggingTabId = null;
 
 // ---- markdown preview state ----
 let previewVisible = false;
+let previewTimer = null;
 
-// ---- editor ----
+// Split view
+let splitEnabled = false;
+let splitTabId = null;
+let splitDisplayedTabId = null;
+let splitDisplayedContent = '';
+let splitDisplayedLanguage = null;
+
+// Paths that have changed on disk since the tab was last saved/loaded.
+const changedOnDisk = new Set();
+
+let lastStatsText = '0 lines · 0 words · 0 chars';
+function updateStatsText(content) {
+  const { chars, words, lines } = textStats(content);
+  lastStatsText = `${lines} lines · ${words} words · ${chars} chars`;
+}
+
+// ---- primary editor ----
 const editor = new Editor(editorHost, {
-  dark: prefs.dark,
+  dark: isDark,
   fontSize: prefs.fontSize,
   wordWrap: prefs.wordWrap,
   indent: prefs.indent,
   onChange: (content) => {
+    displayedContent = content;
     if (store.active) store.updateContent(store.active.id, content);
-    if (previewVisible) renderPreview();
+    updateStatsText(content);
+    if (store.active) statusChars.textContent = lastStatsText;
+    if (previewVisible) scheduleRenderPreview();
+    // Keep split pane in sync if it shows the same tab.
+    if (splitEnabled && splitTabId === store.activeId && splitEditor) {
+      if (splitDisplayedContent !== content) {
+        splitEditor.setDocument(content, store.active.language, store.active.bookmarks || []);
+        splitDisplayedContent = content;
+        splitDisplayedLanguage = store.active.language;
+        splitDisplayedTabId = store.active.id;
+      }
+    }
   },
   onCursor: ({ line, col }) => {
     statusPos.textContent = `Ln ${line}, Col ${col}`;
-    const { chars, words, lines } = textStats(editor.getContent());
-    statusChars.textContent = `${lines} lines · ${words} words · ${chars} chars`;
+    statusChars.textContent = lastStatsText;
+  },
+  onBookmarksChange: (lines) => {
+    if (store.active) store.setBookmarks(store.active.id, lines);
   },
 });
 
+// Secondary editor (lazy-created when split opens)
+let splitEditor = null;
+function ensureSplitEditor() {
+  if (splitEditor) return splitEditor;
+  splitEditor = new Editor(editorSplitHost, {
+    dark: isDark,
+    fontSize: prefs.fontSize,
+    wordWrap: prefs.wordWrap,
+    indent: prefs.indent,
+    onChange: (content) => {
+      if (splitTabId == null) return;
+      splitDisplayedContent = content;
+      store.updateContent(splitTabId, content);
+      if (store.activeId === splitTabId) {
+        // Primary is same tab — refresh primary only if content diverged.
+        if (displayedContent !== content) {
+          editor.setDocument(content, store.tabs.find((t) => t.id === splitTabId)?.language || 'plaintext');
+          displayedContent = content;
+        }
+      }
+    },
+    onCursor: () => {},
+    onBookmarksChange: (lines) => {
+      if (splitTabId != null) store.setBookmarks(splitTabId, lines);
+    },
+  });
+  return splitEditor;
+}
+
 // ---- tab store + rendering ----
 const store = new TabStore(renderTabs);
-
-// Track which tab the editor currently displays, to avoid clobbering edits.
-let displayedTabId = null;
-
-// The tab id currently being dragged for reorder (null when not dragging).
-let draggingTabId = null;
 
 function renderTabs(tabs, activeId) {
   tabBar.innerHTML = '';
@@ -75,8 +186,16 @@ function renderTabs(tabs, activeId) {
 
     const label = document.createElement('span');
     label.className = 'tab-label';
-    label.textContent = (tab.dirty ? '● ' : '') + tab.name;
-    label.title = tab.path || tab.name;
+    const diskChanged = tab.path && changedOnDisk.has(tab.path);
+    label.textContent =
+      (tab.dirty ? '● ' : '') +
+      (diskChanged ? '↻ ' : '') +
+      (tab.truncated ? '✂ ' : '') +
+      tab.name;
+    label.title =
+      (tab.path || tab.name) +
+      (tab.truncated ? ' (truncated open)' : '') +
+      (diskChanged ? ' (changed on disk)' : '');
     el.appendChild(label);
 
     const close = document.createElement('span');
@@ -90,14 +209,26 @@ function renderTabs(tabs, activeId) {
     el.appendChild(close);
 
     el.addEventListener('click', () => switchTo(tab.id));
+    el.addEventListener('auxclick', (e) => {
+      if (e.button === 1) {
+        e.preventDefault();
+        closeTab(tab.id);
+      }
+    });
+    el.addEventListener('contextmenu', (e) => {
+      e.preventDefault();
+      showTabContextMenu(e, tab.id);
+    });
 
-    // ---- drag to reorder ----
     el.addEventListener('dragstart', (e) => {
       draggingTabId = tab.id;
       el.classList.add('dragging');
       e.dataTransfer.effectAllowed = 'move';
-      // Some platforms require data to be set for the drag to start.
-      try { e.dataTransfer.setData('text/plain', String(tab.id)); } catch { /* ignore */ }
+      try {
+        e.dataTransfer.setData('text/plain', String(tab.id));
+      } catch {
+        /* ignore */
+      }
     });
     el.addEventListener('dragend', () => {
       draggingTabId = null;
@@ -123,22 +254,72 @@ function renderTabs(tabs, activeId) {
     tabBar.appendChild(el);
   }
 
-  // Sync editor content to the active tab if it changed.
   const active = tabs.find((t) => t.id === activeId) || null;
-  if (active && active.id !== displayedTabId) {
-    editor.setDocument(active.content, active.language);
-    displayedTabId = active.id;
-    editor.focus();
-    // A newly-focused tab that isn't markdown should hide the preview.
-    syncPreviewVisibility(active);
-  }
-  if (!active) {
+  if (active) {
+    const switched = active.id !== displayedTabId;
+    const contentChanged = displayedContent !== active.content;
+    const languageChanged = active.language !== displayedLanguage;
+
+    if (switched || contentChanged || languageChanged) {
+      if (displayedTabId != null) {
+        editorState.set(displayedTabId, {
+          selection: editor.getSelection(),
+          scroll: editor.getScroll(),
+        });
+        // Persist bookmarks from editor into store before leave.
+        store.setBookmarks(displayedTabId, editor.getBookmarks());
+      }
+
+      if (switched || contentChanged) {
+        editor.setDocument(active.content, active.language, active.bookmarks || []);
+        displayedTabId = active.id;
+        displayedLanguage = active.language;
+        displayedContent = active.content;
+        const incoming = editorState.get(active.id);
+        if (incoming) {
+          editor.setSelection(incoming.selection);
+          editor.setScroll(incoming.scroll);
+        }
+      } else if (languageChanged) {
+        editor.setLanguage(active.language);
+        displayedLanguage = active.language;
+      }
+
+      editor.focus();
+      syncPreviewVisibility(active);
+    }
+  } else {
     displayedTabId = null;
+    displayedLanguage = null;
+    displayedContent = '';
     setPreviewVisible(false);
   }
+
   if (active && previewVisible) renderPreview();
   updateStatus(active);
   scheduleSessionSave();
+  scheduleWatchFiles();
+  refreshSplitSelect();
+  syncSplitEditor();
+
+  for (const id of editorState.keys()) {
+    if (!tabs.some((t) => t.id === id)) editorState.delete(id);
+  }
+
+  // If split tab was closed, pick another.
+  if (splitEnabled && splitTabId != null && !tabs.some((t) => t.id === splitTabId)) {
+    splitTabId = tabs.find((t) => t.id !== activeId)?.id ?? tabs[0]?.id ?? null;
+    refreshSplitSelect();
+    syncSplitEditor();
+  }
+}
+
+let watchTimer = null;
+function scheduleWatchFiles() {
+  clearTimeout(watchTimer);
+  watchTimer = setTimeout(() => {
+    window.api.watchFiles(store.tabs.map((t) => t.path).filter(Boolean));
+  }, 500);
 }
 
 function updateStatus(tab) {
@@ -147,11 +328,13 @@ function updateStatus(tab) {
     statusEol.textContent = '';
     statusPos.textContent = '';
     statusChars.textContent = '';
+    statusExtra.textContent = '';
     document.title = 'Notepad';
     return;
   }
-  statusLang.textContent = displayName(tab.language);
+  statusLang.textContent = displayName(tab.language) + (tab.langOverride ? ' *' : '');
   statusEol.textContent = `UTF-8  ${tab.eol || 'LF'}`;
+  statusExtra.textContent = tab.truncated ? 'truncated' : '';
   document.title = (tab.dirty ? '● ' : '') + tab.name + ' — Notepad';
 }
 
@@ -163,16 +346,24 @@ function switchTo(id) {
 function renderPreview() {
   const tab = store.active;
   if (!tab) return;
-  previewEl.innerHTML = renderMarkdown(editor.getContent());
+  previewEl.innerHTML = renderMarkdown(editor.getContent(), { filePath: tab.path });
+}
+
+function scheduleRenderPreview() {
+  clearTimeout(previewTimer);
+  previewTimer = setTimeout(renderPreview, 150);
 }
 
 function setPreviewVisible(on) {
   previewVisible = on;
   previewEl.classList.toggle('hidden', !on);
-  if (on) renderPreview();
+  if (on) {
+    // Preview and split both use horizontal space; prefer preview when both requested.
+    if (splitEnabled) setSplitEnabled(false);
+    renderPreview();
+  }
 }
 
-// Only markdown tabs can show the preview; hide it for anything else.
 function syncPreviewVisibility(tab) {
   if (previewVisible && (!tab || tab.language !== 'markdown')) {
     setPreviewVisible(false);
@@ -181,35 +372,140 @@ function syncPreviewVisibility(tab) {
 
 function togglePreview() {
   const tab = store.active;
-  if (!tab || tab.language !== 'markdown') {
-    // Nudge: preview only applies to markdown. Do nothing loud.
-    return;
-  }
+  if (!tab || tab.language !== 'markdown') return;
   setPreviewVisible(!previewVisible);
 }
+
+// ---- split view ----
+function setSplitEnabled(on) {
+  splitEnabled = !!on;
+  splitPane.classList.toggle('hidden', !splitEnabled);
+  if (splitEnabled) {
+    if (previewVisible) setPreviewVisible(false);
+    ensureSplitEditor();
+    applyThemeToEditors();
+    if (splitTabId == null || !store.tabs.some((t) => t.id === splitTabId)) {
+      // Prefer a different open tab; else same tab.
+      const other = store.tabs.find((t) => t.id !== store.activeId);
+      splitTabId = other ? other.id : store.activeId;
+    }
+    refreshSplitSelect();
+    syncSplitEditor(true);
+  }
+}
+
+function toggleSplit() {
+  setSplitEnabled(!splitEnabled);
+}
+
+function refreshSplitSelect() {
+  if (!splitTabSelect) return;
+  const prev = splitTabId;
+  splitTabSelect.innerHTML = '';
+  for (const tab of store.tabs) {
+    const opt = document.createElement('option');
+    opt.value = String(tab.id);
+    opt.textContent = (tab.dirty ? '● ' : '') + tab.name;
+    splitTabSelect.appendChild(opt);
+  }
+  if (prev != null && store.tabs.some((t) => t.id === prev)) {
+    splitTabSelect.value = String(prev);
+    splitTabId = prev;
+  } else if (store.tabs.length) {
+    splitTabId = store.tabs[0].id;
+    splitTabSelect.value = String(splitTabId);
+  }
+}
+
+function syncSplitEditor(force) {
+  if (!splitEnabled || !splitEditor || splitTabId == null) return;
+  const tab = store.tabs.find((t) => t.id === splitTabId);
+  if (!tab) return;
+  const needDoc =
+    force ||
+    splitDisplayedTabId !== tab.id ||
+    splitDisplayedContent !== tab.content ||
+    splitDisplayedLanguage !== tab.language;
+  if (needDoc) {
+    splitEditor.setDocument(tab.content, tab.language, tab.bookmarks || []);
+    splitDisplayedTabId = tab.id;
+    splitDisplayedContent = tab.content;
+    splitDisplayedLanguage = tab.language;
+  }
+}
+
+splitTabSelect.addEventListener('change', () => {
+  const id = parseInt(splitTabSelect.value, 10);
+  if (!Number.isNaN(id)) {
+    splitTabId = id;
+    syncSplitEditor(true);
+  }
+});
 
 // ---- file operations ----
 function newTab() {
   store.newTab();
 }
 
-// Optionally trim trailing whitespace before writing. If it changes the active
-// editor's content, push the trimmed text back into the editor so the view matches disk.
-function contentForSave(tab) {
-  if (!prefs.trimOnSave) return tab.content;
-  const trimmed = trimTrailingWhitespace(tab.content);
-  if (trimmed !== tab.content) {
-    store.updateContent(tab.id, trimmed);
-    if (tab.id === displayedTabId) editor.setDocument(trimmed, tab.language);
+async function newFromClipboard() {
+  try {
+    const text = await navigator.clipboard.readText();
+    store.newTab(text || '', 'Clipboard');
+  } catch {
+    store.newTab('', 'Clipboard');
   }
-  return trimmed;
+}
+
+// Ensure the TabStore has the latest content from the live editor (active or split).
+function syncEditorToStore(tab) {
+  let content = null;
+  if (tab.id === displayedTabId) content = editor.getContent();
+  else if (splitEnabled && tab.id === splitTabId && splitEditor) content = splitEditor.getContent();
+  if (content != null && content !== tab.content) {
+    store.updateContent(tab.id, content);
+    if (tab.id === displayedTabId) displayedContent = content;
+  }
+}
+
+// Apply "trim trailing whitespace on save" to the in-memory document and editors.
+function applyTrimOnSave(tab) {
+  if (!prefs.trimOnSave) return;
+  syncEditorToStore(tab);
+  const normalized = convertLineEndings(tab.content, 'LF');
+  const trimmed = trimTrailingWhitespace(normalized);
+  if (trimmed === tab.content) return;
+  store.updateContent(tab.id, trimmed);
+  if (tab.id === displayedTabId) {
+    const savedSel = editor.getSelectionLineCol();
+    editor.setDocument(trimmed, tab.language, tab.bookmarks || []);
+    editor.setSelectionLineCol(savedSel);
+    displayedContent = trimmed;
+  } else if (splitEnabled && tab.id === splitTabId && splitEditor) {
+    splitEditor.setDocument(trimmed, tab.language, tab.bookmarks || []);
+  }
+}
+
+// Build disk bytes for a tab. Callers must run prepareTabForSave() first if they
+// want trim-on-save side effects applied before this returns a value.
+function contentForSave(tab) {
+  syncEditorToStore(tab);
+  const content = convertLineEndings(tab.content, 'LF');
+  return contentForDisk(content, { eol: tab.eol || 'LF', trim: false });
+}
+
+// Sync live editors and apply trim-on-save before writing.
+function prepareTabForSave(tab) {
+  syncEditorToStore(tab);
+  applyTrimOnSave(tab);
 }
 
 async function saveActive() {
   const tab = store.active;
   if (!tab) return false;
+  prepareTabForSave(tab);
   const res = await window.api.saveFile({ path: tab.path, content: contentForSave(tab) });
   if (res && res.path) {
+    changedOnDisk.delete(res.path);
     store.markSaved(tab.id, res.path);
     return true;
   }
@@ -219,72 +515,136 @@ async function saveActive() {
 async function saveActiveAs() {
   const tab = store.active;
   if (!tab) return false;
-  const res = await window.api.saveFileAs({ content: contentForSave(tab), defaultPath: tab.path || tab.name });
+  prepareTabForSave(tab);
+  const defaultPath = tab.path || (tab.name === 'Untitled' || tab.name === 'Clipboard' ? 'Untitled.txt' : tab.name);
+  const res = await window.api.saveFileAs({ content: contentForSave(tab), defaultPath });
   if (res && res.path) {
+    changedOnDisk.delete(res.path);
     store.markSaved(tab.id, res.path);
     return true;
   }
   return false;
 }
 
-// Save a specific tab that already has a path (used by auto-save on blur).
-async function saveTabIfPathed(id) {
-  const tab = store.tabs.find((t) => t.id === id);
-  if (!tab || !tab.path || !tab.dirty) return;
-  const res = await window.api.saveFile({ path: tab.path, content: contentForSave(tab) });
-  if (res && res.path) store.markSaved(tab.id, res.path);
+async function saveAll() {
+  const dirty = store.dirtyTabs();
+  for (const tab of dirty) {
+    store.activate(tab.id);
+    const saved = tab.path ? await saveActive() : await saveActiveAs();
+    if (!saved) break;
+  }
 }
 
-// Close a tab, prompting to save if dirty. Returns true if it closed.
+async function reloadFromDisk() {
+  const tab = store.active;
+  if (!tab || !tab.path) return;
+  if (tab.dirty) {
+    const choice = await window.api.confirmUnsaved({ name: tab.name });
+    if (choice === 2) return;
+    if (choice === 0) {
+      const saved = await saveActive();
+      if (!saved) return;
+    }
+  }
+  await loadPathIntoTab(tab.path);
+}
+
+async function loadPathIntoTab(filePath) {
+  let res = await window.api.readFile(filePath);
+  if (res.tooLarge) {
+    res = await window.api.readFileTruncated(filePath);
+  }
+  if (res.error) {
+    window.alert(`Could not reload:\n${res.error}`);
+    return;
+  }
+  changedOnDisk.delete(filePath);
+  store.openFile(filePath, res.content, { truncated: !!res.truncated });
+}
+
 async function closeTab(id) {
   const tab = store.tabs.find((t) => t.id === id);
   if (!tab) return true;
   if (tab.dirty) {
     const choice = await window.api.confirmUnsaved({ name: tab.name });
-    if (choice === 2) return false;            // Cancel
-    if (choice === 0) {                          // Save
+    if (choice === 2) return false;
+    if (choice === 0) {
       store.activate(id);
       const saved = await saveActive();
-      if (!saved) return false;                  // save cancelled → abort close
+      if (!saved) return false;
     }
-    // choice === 1 (Don't Save) → fall through and discard
   }
   store.close(id);
   return true;
 }
 
-// Quit flow: snapshot the session, prompt for each dirty tab, then tell main to quit.
-// Guarded against re-entrancy: a second quit gesture while a save dialog is open must
-// not start a parallel run (which would double-prompt and race the session write).
+// Quit / close-window flow: fixed so bulk "Don't Save" does not re-prompt per tab.
 let quitInProgress = false;
-async function handleBeforeQuit() {
+async function handleBeforeQuit(mode = 'quit') {
   if (quitInProgress) return;
   quitInProgress = true;
   try {
-    // Cancel any pending debounced save so a late fire-and-forget write can't race
-    // (or overwrite) the awaited snapshot below.
     clearTimeout(sessionTimer);
+    clearTimeout(watchTimer);
 
-    // Snapshot EVERYTHING currently open BEFORE closing dirty tabs, and await the
-    // write so it reaches disk before the process exits. Capturing here (not after
-    // the loop) means tabs the user chooses to Save — which closeTab removes from the
-    // store — are still in the restored session, and a dirty tab the user declines to
-    // save is preserved with its unsaved content (crash-recovery semantics).
+    // Snapshot bookmarks from live editors into store before serialize.
+    if (store.active) store.setBookmarks(store.active.id, editor.getBookmarks());
+    if (splitEnabled && splitTabId != null && splitEditor) {
+      store.setBookmarks(splitTabId, splitEditor.getBookmarks());
+    }
+
     await window.api.saveSessionAwait(store.serialize());
+
+    const dirty = store.dirtyTabs();
+    if (dirty.length > 1) {
+      const choice = await window.api.confirmUnsavedAll({
+        count: dirty.length,
+        names: dirty.map((t) => t.name),
+      });
+      if (choice === 2) {
+        quitInProgress = false;
+        window.api.quitCancelled();
+        return;
+      }
+      if (choice === 0) {
+        for (const tab of dirty.filter((t) => t.path)) {
+          store.activate(tab.id);
+          const saved = await saveActive();
+          if (!saved) {
+            quitInProgress = false;
+            window.api.quitCancelled();
+            return;
+          }
+        }
+        // Remaining dirty are untitled — prompt individually via closeTab below.
+      } else if (choice === 1) {
+        // Don't Save: discard all dirty flags and exit without further prompts.
+        for (const tab of store.dirtyTabs()) {
+          store.discardDirty(tab.id);
+        }
+        finishQuitOrClose(mode);
+        return;
+      }
+    }
 
     for (const tab of store.dirtyTabs()) {
       const ok = await closeTab(tab.id);
       if (!ok) {
-        quitInProgress = false; // user cancelled → stay open, allow future quits
+        quitInProgress = false;
+        window.api.quitCancelled();
         return;
       }
     }
-    window.api.quit();
+    finishQuitOrClose(mode);
   } catch (err) {
-    // Never let a rejected IPC call leave the app unquittable: log and quit anyway.
     console.error('quit flow error:', err);
-    window.api.quit();
+    finishQuitOrClose(mode);
   }
+}
+
+function finishQuitOrClose(mode) {
+  if (mode === 'close-window') window.api.closeWindow();
+  else window.api.quit();
 }
 
 // ---- session persistence (debounced) ----
@@ -294,73 +654,121 @@ function scheduleSessionSave() {
   sessionTimer = setTimeout(saveSessionNow, 500);
 }
 function saveSessionNow() {
+  if (store.active) store.setBookmarks(store.active.id, editor.getBookmarks());
   window.api.saveSession(store.serialize());
 }
 
 // ---- theme + zoom + wrap + indent ----
-function toggleTheme() {
-  prefs.dark = !prefs.dark;
-  editor.setTheme(prefs.dark);
-  document.documentElement.dataset.theme = prefs.dark ? 'dark' : 'light';
+function applyThemeToEditors() {
+  editor.setTheme(isDark);
+  if (splitEditor) splitEditor.setTheme(isDark);
+  document.documentElement.dataset.theme = isDark ? 'dark' : 'light';
+}
+
+function applyThemeMode(mode) {
+  prefs.themeMode = mode;
+  isDark = resolveDark(mode);
+  applyThemeToEditors();
   savePrefs(prefs);
+}
+
+function toggleTheme() {
+  // Cycle light ↔ dark (explicit); leave system mode on settings.
+  applyThemeMode(isDark ? 'light' : 'dark');
 }
 
 function zoom(delta) {
   prefs.fontSize = Math.min(FONT_MAX, Math.max(FONT_MIN, prefs.fontSize + delta));
   editor.setFontSize(prefs.fontSize);
+  if (splitEditor) splitEditor.setFontSize(prefs.fontSize);
   savePrefs(prefs);
 }
 function zoomReset() {
   prefs.fontSize = 14;
   editor.setFontSize(prefs.fontSize);
+  if (splitEditor) splitEditor.setFontSize(prefs.fontSize);
   savePrefs(prefs);
 }
 
 function toggleWordWrap() {
   prefs.wordWrap = editor.toggleWordWrap();
+  if (splitEditor) splitEditor.setWordWrap(prefs.wordWrap);
   savePrefs(prefs);
 }
 
 function setIndentType(type) {
   prefs.indent = { ...prefs.indent, type };
   editor.setIndent(prefs.indent);
+  if (splitEditor) splitEditor.setIndent(prefs.indent);
   savePrefs(prefs);
 }
 function setIndentWidth(width) {
-  prefs.indent = { ...prefs.indent, width };
+  prefs.indent = { ...prefs.indent, width: Number(width) };
   editor.setIndent(prefs.indent);
+  if (splitEditor) splitEditor.setIndent(prefs.indent);
   savePrefs(prefs);
 }
 
-// ---- new editor/file actions ----
+// ---- text actions ----
 function insertDateTime() {
-  // Locale date + time, e.g. "7/14/2026, 3:04:22 PM"
   editor.insertText(new Date().toLocaleString());
+}
+
+function applyCase(fn) {
+  const { from, to, text } = editor.getTransformRange();
+  editor.replaceRange(from, to, fn(text));
+}
+
+function formatActiveJson() {
+  const tab = store.active;
+  if (!tab) return;
+  const res = formatJson(editor.getContent());
+  if (!res.ok) {
+    window.alert(`Invalid JSON:\n${res.error}`);
+    return;
+  }
+  const savedSel = editor.getSelectionLineCol();
+  editor.setDocument(res.text, tab.language === 'plaintext' ? 'json' : tab.language, tab.bookmarks || []);
+  if (tab.language === 'plaintext') store.setLanguage(tab.id, 'json');
+  editor.setSelectionLineCol(savedSel);
+  store.updateContent(tab.id, res.text);
+  displayedContent = res.text;
 }
 
 function trimActiveWhitespace() {
   const tab = store.active;
   if (!tab) return;
-  const trimmed = trimTrailingWhitespace(editor.getContent());
-  if (trimmed !== editor.getContent()) {
-    editor.setDocument(trimmed, tab.language);
+  const original = editor.getContent();
+  const trimmed = trimTrailingWhitespace(original);
+  if (trimmed !== original) {
+    const savedSel = editor.getSelectionLineCol();
+    editor.setDocument(trimmed, tab.language, tab.bookmarks || []);
+    editor.setSelectionLineCol(savedSel);
     store.updateContent(tab.id, trimmed);
+    displayedContent = trimmed;
   }
 }
 
 function convertEol(target) {
   const tab = store.active;
   if (!tab) return;
-  const converted = convertLineEndings(editor.getContent(), target);
-  editor.setDocument(converted, tab.language);
-  store.setEol(tab.id, target, converted);
+  const original = editor.getContent();
+  const converted = convertLineEndings(original, target);
+  if (converted !== original) {
+    const savedSel = editor.getSelectionLineCol();
+    editor.setDocument(converted, tab.language, tab.bookmarks || []);
+    editor.setSelectionLineCol(savedSel);
+    store.setEol(tab.id, target, converted);
+    displayedContent = converted;
+  } else {
+    store.setEol(tab.id, target, original);
+  }
 }
 
 function reopenClosedTab() {
   store.reopenClosed();
 }
 
-// Move the active tab one slot left (-1) or right (+1) in the tab bar.
 function moveActiveTab(delta) {
   const tab = store.active;
   if (!tab) return;
@@ -368,15 +776,155 @@ function moveActiveTab(delta) {
   store.moveTab(tab.id, idx + delta);
 }
 
+async function closeOtherTabs(keepId) {
+  const ids = store.tabs.filter((t) => t.id !== keepId).map((t) => t.id);
+  for (const id of ids) {
+    const ok = await closeTab(id);
+    if (!ok) break;
+  }
+}
+
+async function closeTabsToRight(anchorId) {
+  const idx = store.tabs.findIndex((t) => t.id === anchorId);
+  if (idx === -1) return;
+  const ids = store.tabs.slice(idx + 1).map((t) => t.id);
+  for (const id of ids) {
+    const ok = await closeTab(id);
+    if (!ok) break;
+  }
+}
+
+function copyTabPath(id) {
+  const tab = store.tabs.find((t) => t.id === id);
+  if (tab && tab.path) navigator.clipboard.writeText(tab.path);
+}
+
+function copyTabFilename(id) {
+  const tab = store.tabs.find((t) => t.id === id);
+  if (tab) navigator.clipboard.writeText(tab.name);
+}
+
+function revealTabInFinder(id) {
+  const tab = store.tabs.find((t) => t.id === id);
+  if (tab && tab.path) window.api.revealInFinder(tab.path);
+}
+
 function revealInFinder() {
   const tab = store.active;
   if (tab && tab.path) window.api.revealInFinder(tab.path);
 }
 
+function copyPath() {
+  if (store.active) copyTabPath(store.active.id);
+}
+function copyFilename() {
+  if (store.active) copyTabFilename(store.active.id);
+}
+
 async function exportPdf() {
   const tab = store.active;
-  await window.api.exportPdf({ defaultName: tab ? tab.name.replace(/\.[^.]+$/, '') : 'document' });
+  await window.api.exportPdf({
+    defaultName: tab ? tab.name.replace(/\.[^.]+$/, '') : 'document',
+  });
 }
+
+// ---- language override menu ----
+function showLanguageMenu(anchorEl) {
+  const tab = store.active;
+  if (!tab) return;
+  langMenu.innerHTML = '';
+  const keys = Object.keys(LANGUAGES);
+  for (const key of keys) {
+    const el = document.createElement('div');
+    el.className = 'ctx-item' + (tab.language === key ? ' active' : '');
+    el.textContent = LANGUAGES[key];
+    el.addEventListener('click', () => {
+      store.setLanguage(tab.id, key);
+      editor.setLanguage(key);
+      displayedLanguage = key;
+      hideLanguageMenu();
+    });
+    langMenu.appendChild(el);
+  }
+  const rect = anchorEl.getBoundingClientRect();
+  langMenu.style.left = `${Math.min(rect.left, window.innerWidth - 200)}px`;
+  langMenu.style.top = `${Math.max(8, rect.top - 200)}px`;
+  langMenu.classList.remove('hidden');
+}
+
+function hideLanguageMenu() {
+  langMenu.classList.add('hidden');
+}
+
+statusLang.addEventListener('click', (e) => {
+  e.stopPropagation();
+  if (langMenu.classList.contains('hidden')) showLanguageMenu(statusLang);
+  else hideLanguageMenu();
+});
+
+// ---- tab context menu ----
+function showTabContextMenu(event, tabId) {
+  event.preventDefault();
+  const tab = store.tabs.find((t) => t.id === tabId);
+  if (!tab) return;
+
+  const items = [
+    { label: 'Close', action: () => closeTab(tabId) },
+    { label: 'Close Others', action: () => closeOtherTabs(tabId) },
+    { label: 'Close to the Right', action: () => closeTabsToRight(tabId) },
+    { type: 'sep' },
+    { label: 'Copy Path', action: () => copyTabPath(tabId), disabled: !tab.path },
+    { label: 'Copy Filename', action: () => copyTabFilename(tabId) },
+    { label: 'Reveal in Finder', action: () => revealTabInFinder(tabId), disabled: !tab.path },
+    { type: 'sep' },
+    {
+      label: 'Open in Split',
+      action: () => {
+        splitTabId = tabId;
+        setSplitEnabled(true);
+      },
+    },
+  ];
+
+  tabContextMenu.innerHTML = '';
+  for (const item of items) {
+    if (item.type === 'sep') {
+      const sep = document.createElement('div');
+      sep.className = 'ctx-sep';
+      tabContextMenu.appendChild(sep);
+      continue;
+    }
+    const el = document.createElement('div');
+    el.className = 'ctx-item' + (item.disabled ? ' ctx-disabled' : '');
+    el.textContent = item.label;
+    if (!item.disabled) {
+      el.addEventListener('click', () => {
+        hideTabContextMenu();
+        item.action();
+      });
+    }
+    tabContextMenu.appendChild(el);
+  }
+
+  const x = Math.min(event.clientX, window.innerWidth - 200);
+  const y = Math.min(event.clientY, window.innerHeight - 200);
+  tabContextMenu.style.left = `${x}px`;
+  tabContextMenu.style.top = `${y}px`;
+  tabContextMenu.classList.remove('hidden');
+}
+
+function hideTabContextMenu() {
+  tabContextMenu.classList.add('hidden');
+}
+
+window.addEventListener('click', (e) => {
+  if (!tabContextMenu.contains(e.target)) hideTabContextMenu();
+  if (!langMenu.contains(e.target) && e.target !== statusLang) hideLanguageMenu();
+});
+window.addEventListener('blur', () => {
+  hideTabContextMenu();
+  hideLanguageMenu();
+});
 
 // ---- settings panel ----
 const settingsOverlay = document.getElementById('settings-overlay');
@@ -387,16 +935,17 @@ const setIndentTypeEl = document.getElementById('set-indent-type');
 const setIndentWidthEl = document.getElementById('set-indent-width');
 const setWrap = document.getElementById('set-wrap');
 const setTrim = document.getElementById('set-trim');
+const setRestore = document.getElementById('set-restore');
 
-// Reflect current prefs into the settings controls.
 function syncSettingsUI() {
-  setTheme.value = prefs.dark ? 'dark' : 'light';
+  setTheme.value = prefs.themeMode || 'system';
   setFont.value = String(prefs.fontSize);
   setFontVal.textContent = `${prefs.fontSize}px`;
   setIndentTypeEl.value = prefs.indent.type;
   setIndentWidthEl.value = String(prefs.indent.width);
   setWrap.checked = !!prefs.wordWrap;
   setTrim.checked = !!prefs.trimOnSave;
+  setRestore.checked = prefs.restoreSession !== false;
 }
 
 function openSettings() {
@@ -408,16 +957,12 @@ function closeSettings() {
   editor.focus();
 }
 
-// Each control drives the SAME pref-mutating helpers the menu items use, so there's
-// one source of truth for applying a preference (DRY).
-setTheme.addEventListener('change', () => {
-  const wantDark = setTheme.value === 'dark';
-  if (wantDark !== prefs.dark) toggleTheme();
-});
+setTheme.addEventListener('change', () => applyThemeMode(setTheme.value));
 setFont.addEventListener('input', () => {
   const px = Math.min(FONT_MAX, Math.max(FONT_MIN, parseInt(setFont.value, 10) || 14));
   prefs.fontSize = px;
   editor.setFontSize(px);
+  if (splitEditor) splitEditor.setFontSize(px);
   savePrefs(prefs);
   setFontVal.textContent = `${px}px`;
 });
@@ -430,74 +975,380 @@ setTrim.addEventListener('change', () => {
   prefs.trimOnSave = setTrim.checked;
   savePrefs(prefs);
 });
+setRestore.addEventListener('change', () => {
+  prefs.restoreSession = setRestore.checked;
+  savePrefs(prefs);
+});
 
 document.getElementById('settings-close').addEventListener('click', closeSettings);
 settingsOverlay.addEventListener('click', (e) => {
-  if (e.target === settingsOverlay) closeSettings(); // click backdrop to dismiss
-});
-document.addEventListener('keydown', (e) => {
-  if (e.key === 'Escape' && !settingsOverlay.classList.contains('hidden')) closeSettings();
+  if (e.target === settingsOverlay) closeSettings();
 });
 
-// Ctrl+Tab / Ctrl+Shift+Tab rotate tabs from the menu accelerators. Additionally,
-// honor a bare Shift+Tab as tab-rotate WHEN the editor does not have focus — inside
-// the editor, Shift+Tab must stay as outdent (a code-editing essential), so we only
-// hijack it when focus is elsewhere (e.g. the tab bar or chrome).
-document.addEventListener('keydown', (e) => {
-  if (e.key !== 'Tab' || !e.shiftKey || e.metaKey || e.ctrlKey || e.altKey) return;
-  const inEditor = document.activeElement && document.activeElement.closest && document.activeElement.closest('.cm-editor');
-  if (inEditor) return; // let CodeMirror outdent
-  e.preventDefault();
-  store.activateRelative(1);
+// Follow OS theme when in system mode.
+if (window.matchMedia) {
+  window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => {
+    if (prefs.themeMode === 'system') {
+      isDark = systemPrefersDark();
+      applyThemeToEditors();
+    }
+  });
+}
+
+// ---- quick open ----
+const quickOpenOverlay = document.getElementById('quick-open-overlay');
+const quickOpenInput = document.getElementById('quick-open-input');
+const quickOpenList = document.getElementById('quick-open-list');
+let quickOpenItems = [];
+let quickOpenIndex = 0;
+
+function basename(p) {
+  return (p || '').split(/[\\/]/).pop();
+}
+
+async function openQuickOpen() {
+  const recent = (await window.api.getRecentFiles()) || [];
+  const openPaths = new Set(store.tabs.map((t) => t.path).filter(Boolean));
+  const items = [];
+
+  for (const tab of store.tabs) {
+    items.push({
+      kind: 'tab',
+      id: tab.id,
+      name: tab.name,
+      path: tab.path || '',
+      label: tab.path || tab.name,
+    });
+  }
+  for (const p of recent) {
+    if (openPaths.has(p)) continue;
+    items.push({
+      kind: 'recent',
+      id: null,
+      name: basename(p),
+      path: p,
+      label: p,
+    });
+  }
+
+  quickOpenItems = items;
+  quickOpenIndex = 0;
+  quickOpenInput.value = '';
+  renderQuickOpenList('');
+  quickOpenOverlay.classList.remove('hidden');
+  quickOpenInput.focus();
+}
+
+function closeQuickOpen() {
+  quickOpenOverlay.classList.add('hidden');
+  editor.focus();
+}
+
+function renderQuickOpenList(query) {
+  const q = (query || '').trim().toLowerCase();
+  const filtered = !q
+    ? quickOpenItems
+    : quickOpenItems.filter(
+        (it) => it.name.toLowerCase().includes(q) || (it.path && it.path.toLowerCase().includes(q))
+      );
+  quickOpenList.innerHTML = '';
+  if (filtered.length === 0) {
+    const empty = document.createElement('div');
+    empty.className = 'qo-empty';
+    empty.textContent = 'No matches';
+    quickOpenList.appendChild(empty);
+    return;
+  }
+  quickOpenIndex = Math.min(quickOpenIndex, filtered.length - 1);
+  filtered.forEach((it, i) => {
+    const el = document.createElement('div');
+    el.className = 'qo-item' + (i === quickOpenIndex ? ' selected' : '');
+    el.innerHTML = `<div class="qo-name">${escapeHtml(it.name)}${it.kind === 'tab' ? '  (open)' : ''}</div>
+      <div class="qo-path">${escapeHtml(it.path || 'Untitled')}</div>`;
+    el.addEventListener('mousedown', (e) => {
+      e.preventDefault();
+      activateQuickOpenItem(it);
+    });
+    quickOpenList.appendChild(el);
+  });
+  // stash filtered for keyboard
+  quickOpenList._filtered = filtered;
+}
+
+function activateQuickOpenItem(it) {
+  closeQuickOpen();
+  if (!it) return;
+  if (it.kind === 'tab') {
+    store.activate(it.id);
+  } else if (it.path) {
+    window.api.openPath(it.path);
+  }
+}
+
+quickOpenInput.addEventListener('input', () => {
+  quickOpenIndex = 0;
+  renderQuickOpenList(quickOpenInput.value);
 });
 
-// ---- menu wiring (from main via preload) ----
-window.api.onMenu((action) => {
-  switch (action) {
-    case 'new': newTab(); break;
-    case 'save': saveActive(); break;
-    case 'save-as': saveActiveAs(); break;
-    case 'close-tab': if (store.active) closeTab(store.active.id); break;
-    case 'find': editor.openFind(); break;
-    case 'replace': editor.openFind(); break; // CM search panel includes replace
-    case 'goto-line': editor.gotoLine(); break;
-    case 'toggle-comment': editor.toggleComment(); break;
-    case 'dup-line': editor.duplicateLine(); break;
-    case 'move-line-up': editor.moveLine('up'); break;
-    case 'move-line-down': editor.moveLine('down'); break;
-    case 'insert-datetime': insertDateTime(); break;
-    case 'trim-whitespace': trimActiveWhitespace(); break;
-    case 'eol-lf': convertEol('LF'); break;
-    case 'eol-crlf': convertEol('CRLF'); break;
-    case 'reopen-tab': reopenClosedTab(); break;
-    case 'reveal-in-finder': revealInFinder(); break;
-    case 'print': window.api.print(); break;
-    case 'export-pdf': exportPdf(); break;
-    case 'toggle-theme': toggleTheme(); break;
-    case 'toggle-word-wrap': toggleWordWrap(); break;
-    case 'toggle-preview': togglePreview(); break;
-    case 'zoom-in': zoom(1); break;
-    case 'zoom-out': zoom(-1); break;
-    case 'zoom-reset': zoomReset(); break;
-    case 'next-tab': store.activateRelative(1); break;
-    case 'prev-tab': store.activateRelative(-1); break;
-    case 'move-tab-left': moveActiveTab(-1); break;
-    case 'move-tab-right': moveActiveTab(1); break;
-    case 'open-settings': openSettings(); break;
-    case 'before-quit': handleBeforeQuit(); break;
-    default: break;
+quickOpenInput.addEventListener('keydown', (e) => {
+  const filtered = quickOpenList._filtered || [];
+  if (e.key === 'Escape') {
+    e.preventDefault();
+    closeQuickOpen();
+    return;
+  }
+  if (e.key === 'ArrowDown') {
+    e.preventDefault();
+    quickOpenIndex = Math.min(filtered.length - 1, quickOpenIndex + 1);
+    renderQuickOpenList(quickOpenInput.value);
+    return;
+  }
+  if (e.key === 'ArrowUp') {
+    e.preventDefault();
+    quickOpenIndex = Math.max(0, quickOpenIndex - 1);
+    renderQuickOpenList(quickOpenInput.value);
+    return;
+  }
+  if (e.key === 'Enter') {
+    e.preventDefault();
+    activateQuickOpenItem(filtered[quickOpenIndex]);
   }
 });
 
-window.api.onFileOpened(({ path, content }) => {
-  store.openFile(path, content);
+quickOpenOverlay.addEventListener('click', (e) => {
+  if (e.target === quickOpenOverlay) closeQuickOpen();
 });
 
-// Restore a previous session on startup, if one was sent. Otherwise open a blank tab.
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') {
+    if (!settingsOverlay.classList.contains('hidden')) closeSettings();
+    if (!quickOpenOverlay.classList.contains('hidden')) closeQuickOpen();
+    hideLanguageMenu();
+    hideTabContextMenu();
+  }
+});
+
+// ---- menu wiring ----
+window.api.onMenu((action, payload) => {
+  switch (action) {
+    case 'new':
+      newTab();
+      break;
+    case 'new-from-clipboard':
+      newFromClipboard();
+      break;
+    case 'save':
+      saveActive();
+      break;
+    case 'save-as':
+      saveActiveAs();
+      break;
+    case 'save-all':
+      saveAll();
+      break;
+    case 'reload-from-disk':
+      reloadFromDisk();
+      break;
+    case 'close-tab':
+      if (store.active) closeTab(store.active.id);
+      break;
+    case 'find':
+      editor.openFind();
+      break;
+    case 'replace':
+      editor.openFind();
+      break;
+    case 'find-next':
+      editor.findNext();
+      break;
+    case 'find-prev':
+      editor.findPrevious();
+      break;
+    case 'goto-line':
+      editor.gotoLine();
+      break;
+    case 'toggle-bookmark':
+      editor.toggleBookmark();
+      break;
+    case 'next-bookmark':
+      editor.nextBookmark();
+      break;
+    case 'prev-bookmark':
+      editor.prevBookmark();
+      break;
+    case 'toggle-comment':
+      editor.toggleComment();
+      break;
+    case 'case-upper':
+      applyCase(toUpperCase);
+      break;
+    case 'case-lower':
+      applyCase(toLowerCase);
+      break;
+    case 'case-title':
+      applyCase(toTitleCase);
+      break;
+    case 'case-invert':
+      applyCase(invertCase);
+      break;
+    case 'format-json':
+      formatActiveJson();
+      break;
+    case 'dup-line':
+      editor.duplicateLine();
+      break;
+    case 'move-line-up':
+      editor.moveLine('up');
+      break;
+    case 'move-line-down':
+      editor.moveLine('down');
+      break;
+    case 'insert-datetime':
+      insertDateTime();
+      break;
+    case 'trim-whitespace':
+      trimActiveWhitespace();
+      break;
+    case 'eol-lf':
+      convertEol('LF');
+      break;
+    case 'eol-crlf':
+      convertEol('CRLF');
+      break;
+    case 'reopen-tab':
+      reopenClosedTab();
+      break;
+    case 'reveal-in-finder':
+      revealInFinder();
+      break;
+    case 'copy-path':
+      copyPath();
+      break;
+    case 'copy-filename':
+      copyFilename();
+      break;
+    case 'print':
+      window.api.print();
+      break;
+    case 'export-pdf':
+      exportPdf();
+      break;
+    case 'toggle-theme':
+      toggleTheme();
+      break;
+    case 'toggle-word-wrap':
+      toggleWordWrap();
+      break;
+    case 'toggle-preview':
+      togglePreview();
+      break;
+    case 'toggle-split':
+      toggleSplit();
+      break;
+    case 'indent-type':
+      setIndentType(payload || 'spaces');
+      break;
+    case 'indent-width':
+      setIndentWidth(payload || 2);
+      break;
+    case 'zoom-in':
+      zoom(1);
+      break;
+    case 'zoom-out':
+      zoom(-1);
+      break;
+    case 'zoom-reset':
+      zoomReset();
+      break;
+    case 'next-tab':
+      store.activateRelative(1);
+      break;
+    case 'prev-tab':
+      store.activateRelative(-1);
+      break;
+    case 'move-tab-left':
+      moveActiveTab(-1);
+      break;
+    case 'move-tab-right':
+      moveActiveTab(1);
+      break;
+    case 'open-settings':
+      openSettings();
+      break;
+    case 'quick-open':
+      openQuickOpen();
+      break;
+    case 'before-quit':
+      handleBeforeQuit(payload && payload.mode ? payload.mode : 'quit');
+      break;
+    default:
+      break;
+  }
+});
+
+window.api.onFileOpened(({ path: filePath, content, truncated }) => {
+  store.openFile(filePath, content, { truncated: !!truncated });
+});
+
+window.api.onFileChanged(async (filePath) => {
+  const tab = store.tabs.find((t) => t.path === filePath);
+  if (!tab) return;
+  if (!tab.dirty) {
+    // Clean tab — auto-reload
+    const res = await window.api.readFile(filePath);
+    if (res.tooLarge) {
+      const trunc = await window.api.readFileTruncated(filePath);
+      if (!trunc.error) {
+        changedOnDisk.delete(filePath);
+        store.openFile(filePath, trunc.content, { truncated: true });
+      }
+      return;
+    }
+    if (!res.error) {
+      changedOnDisk.delete(filePath);
+      store.openFile(filePath, res.content, { truncated: false });
+    }
+    return;
+  }
+  // Dirty tab — ask once
+  changedOnDisk.add(filePath);
+  store._render();
+  if (tab.id === store.activeId) {
+    const choice = await window.api.confirmFileChanged({ name: tab.name });
+    if (choice === 0) {
+      // Reload
+      const res = await window.api.readFile(filePath);
+      if (res.tooLarge) {
+        const trunc = await window.api.readFileTruncated(filePath);
+        if (!trunc.error) {
+          changedOnDisk.delete(filePath);
+          store.openFile(filePath, trunc.content, { truncated: true });
+        }
+      } else if (!res.error) {
+        changedOnDisk.delete(filePath);
+        store.openFile(filePath, res.content);
+      }
+    }
+    // choice === 1: keep edits, leave ↻ mark
+  }
+});
+
+window.api.onNativeThemeUpdated?.((info) => {
+  if (prefs.themeMode === 'system') {
+    isDark = !!info.shouldUseDarkColors;
+    applyThemeToEditors();
+  }
+});
+
 let started = false;
 window.api.onRestoreSession((session) => {
   if (started) return;
   started = true;
+  if (prefs.restoreSession === false) {
+    newTab();
+    editor.focus();
+    return;
+  }
   const restored = store.restore(session);
   if (!restored) {
     newTab();
@@ -505,16 +1356,8 @@ window.api.onRestoreSession((session) => {
   editor.focus();
 });
 
-// Auto-save pathed dirty tabs when the window loses focus (no silent Save-As).
-window.addEventListener('blur', () => {
-  for (const tab of store.dirtyTabs()) {
-    if (tab.path) saveTabIfPathed(tab.id);
-  }
-});
 
-// Drag-and-drop files onto the window to open them. The renderer can't read the
-// file itself (sandboxed), but Electron exposes the dropped file's path; we hand
-// that to main, which reads it through the normal open flow.
+
 window.addEventListener('dragover', (e) => {
   e.preventDefault();
   e.stopPropagation();
@@ -530,8 +1373,6 @@ window.addEventListener('drop', (e) => {
   }
 });
 
-// ---- startup fallback ----
-// If main never sends restore-session (e.g. run standalone), still show a tab.
 setTimeout(() => {
   if (!started) {
     started = true;
