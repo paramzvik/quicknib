@@ -137,6 +137,19 @@ test('bookmarks round-trip through session', () => {
   assert.deepEqual(b.active.bookmarks, [1, 3]);
 });
 
+test('untitled tab content survives serialize → restore', () => {
+  const a = new TabStore(() => {});
+  a.newTab();
+  a.updateContent(a.active.id, 'scratch content');
+  const b = new TabStore(() => {});
+  b.restore(roundTrip(a.serialize()));
+  assert.equal(b.tabs.length, 1);
+  assert.equal(b.active.path, null);
+  assert.equal(b.active.name, 'Untitled');
+  assert.equal(b.active.content, 'scratch content');
+  assert.equal(b.active.dirty, true);
+});
+
 test('basename is defensive with null or missing paths', () => {
   assert.equal(basename(null), '');
   assert.equal(basename(undefined), '');

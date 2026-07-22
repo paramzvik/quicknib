@@ -53,6 +53,41 @@ const {
 } = require('@codemirror/search');
 const { closeBrackets, closeBracketsKeymap } = require('@codemirror/autocomplete');
 const { oneDark } = require('@codemirror/theme-one-dark');
+const {
+  toggleWrap,
+  toggleListPrefix,
+  listContinuation,
+  toggleCheckbox,
+  toggleNthCheckbox,
+} = require('./textops.js');
+
+// Enter handler: continue a markdown list item, or clear an empty one. Returns
+// false (falls through to the default newline) when the cursor isn't at the end
+// of a list line.
+function continueListOnEnter(view) {
+  const sel = view.state.selection.main;
+  if (!sel.empty) return false;
+  const line = view.state.doc.lineAt(sel.head);
+  if (sel.head !== line.to) return false;
+  const cont = listContinuation(line.text);
+  if (!cont) return false;
+  if (cont.clear !== undefined) {
+    view.dispatch({
+      changes: { from: line.from, to: line.to, insert: '' },
+      selection: { anchor: line.from },
+      scrollIntoView: true,
+      userEvent: 'input',
+    });
+    return true;
+  }
+  view.dispatch({
+    changes: { from: sel.head, insert: cont.insert },
+    selection: { anchor: sel.head + cont.insert.length },
+    scrollIntoView: true,
+    userEvent: 'input',
+  });
+  return true;
+}
 
 // Language package loaders, keyed to match languages.js keys.
 const langLoaders = {
@@ -222,6 +257,7 @@ function baseExtensions(onChange, onCursor, onBookmarksChange) {
     syntaxHighlighting(defaultHighlightStyle, { fallback: true }),
     search({ top: true }),
     keymap.of([
+      { key: 'Enter', run: continueListOnEnter },
       ...closeBracketsKeymap,
       ...defaultKeymap,
       ...historyKeymap,
@@ -377,8 +413,63 @@ class Editor {
     this.view.focus();
   }
 
+  // Apply a pure textops toggle result (bold/italic/list) to the current selection.
+  // ponytail: reads the whole doc per invocation (fine — user-triggered, not per-keystroke).
+  _applyToggle(transform) {
+    const { from, to } = this.view.state.selection.main;
+    const r = transform(this.view.state.doc.toString(), from, to);
+    this.view.dispatch({
+      changes: { from: r.from, to: r.to, insert: r.insert },
+      selection: { anchor: r.selFrom, head: r.selTo },
+      scrollIntoView: true,
+    });
+    this.view.focus();
+  }
+
+  applyWrap(marker) {
+    this._applyToggle((doc, from, to) => toggleWrap(doc, from, to, marker));
+  }
+
+  applyList(kind) {
+    this._applyToggle((doc, from, to) => toggleListPrefix(doc, from, to, kind));
+  }
+
+  // Toggle a task checkbox on each line touched by the selection.
+  toggleCheckboxLines() {
+    const { state } = this.view;
+    const sel = state.selection.main;
+    const first = state.doc.lineAt(sel.from).number;
+    const last = state.doc.lineAt(sel.to > sel.from ? sel.to - 1 : sel.to).number;
+    const changes = [];
+    for (let n = first; n <= last; n++) {
+      const line = state.doc.line(n);
+      const next = toggleCheckbox(line.text);
+      if (next !== line.text) changes.push({ from: line.from, to: line.to, insert: next });
+    }
+    if (changes.length) this.view.dispatch({ changes, scrollIntoView: true, userEvent: 'input' });
+    this.view.focus();
+  }
+
+  // Toggle the Nth checkbox in the document (used when a preview checkbox is clicked).
+  toggleCheckboxN(n) {
+    const r = toggleNthCheckbox(this.view.state.doc.toString(), n);
+    if (!r) return;
+    this.view.dispatch({
+      changes: { from: r.from, to: r.to, insert: r.insert },
+      userEvent: 'input',
+    });
+  }
+
   getScroll() {
     return { left: this.view.scrollDOM.scrollLeft, top: this.view.scrollDOM.scrollTop };
+  }
+
+  // Can the editor still scroll horizontally in `dir` (1 = right, -1 = left)?
+  // Used to distinguish a content scroll from an overscroll tab-switch swipe.
+  canScrollX(dir) {
+    const s = this.view.scrollDOM;
+    if (dir > 0) return s.scrollLeft + s.clientWidth < s.scrollWidth - 1;
+    return s.scrollLeft > 1;
   }
 
   setScroll(pos) {

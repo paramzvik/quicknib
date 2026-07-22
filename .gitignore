@@ -3,3 +3,4 @@ dist/
 renderer/bundle.js
 *.dmg
 .DS_Store
+.tokensave/

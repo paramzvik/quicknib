@@ -13,6 +13,11 @@ contextBridge.exposeInMainWorld('api', {
 
   saveFile: (payload) => ipcRenderer.invoke('save-file', payload),
   saveFileAs: (payload) => ipcRenderer.invoke('save-file-as', payload),
+  autosave: (payload) => ipcRenderer.invoke('autosave', payload),
+  getGlobalShortcut: () => ipcRenderer.invoke('get-global-shortcut'),
+  setGlobalShortcut: (shortcut) => ipcRenderer.invoke('set-global-shortcut', shortcut),
+  getOpenAtLogin: () => ipcRenderer.invoke('get-open-at-login'),
+  setOpenAtLogin: (enabled) => ipcRenderer.invoke('set-open-at-login', enabled),
   confirmUnsaved: (payload) => ipcRenderer.invoke('confirm-unsaved', payload),
   confirmUnsavedAll: (payload) => ipcRenderer.invoke('confirm-unsaved-all', payload),
   confirmFileChanged: (payload) => ipcRenderer.invoke('confirm-file-changed', payload),

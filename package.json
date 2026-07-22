@@ -20,13 +20,24 @@
       "renderer/index.html",
       "renderer/styles.css",
       "renderer/bundle.js",
-      "assets/**/*"
+      "renderer/textops.js",
+      "assets/icon.icns",
+      "assets/icon.png",
+      "assets/trayTemplate.png",
+      "assets/trayTemplate@2x.png"
     ],
     "directories": {
       "output": "dist"
     },
+    "asarUnpack": [
+      "assets/trayTemplate.png",
+      "assets/trayTemplate@2x.png"
+    ],
     "mac": {
       "category": "public.app-category.developer-tools",
+      "extendInfo": {
+        "LSUIElement": true
+      },
       "target": [
         {
           "target": "dmg",

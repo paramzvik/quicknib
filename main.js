@@ -1,11 +1,16 @@
 'use strict';
 
-const { app, BrowserWindow, Menu, dialog, ipcMain, shell, screen, protocol, nativeTheme } = require('electron');
+const { app, BrowserWindow, Menu, dialog, ipcMain, shell, screen, protocol, nativeTheme, Tray, globalShortcut, nativeImage } = require('electron');
 const fs = require('fs').promises;
 const fsSync = require('fs');
 const path = require('path');
+const { contentForDisk } = require('./renderer/textops.js');
 
 let mainWindow = null;
+let tray = null;
+let currentShortcut = null;
+
+const DEFAULT_SHORTCUT = 'Control+Option+J';
 
 // Active fs.watch handles for open files, keyed by absolute path.
 const fileWatchers = new Map();
@@ -22,6 +27,10 @@ const allowedReadRoots = new Set();
 
 // True once the user has asked to quit the whole app (Cmd+Q, menu Quit, dock Quit).
 let isQuitting = false;
+
+// True on the first launch when opened at login: start silently in the menu bar
+// without showing the window. Reset after the first paint.
+let startHidden = false;
 
 // ponytail: 50MB hard cap; large files may open truncated instead of failing.
 const MAX_FILE_BYTES = 50 * 1024 * 1024;
@@ -60,12 +69,14 @@ function addRecent(filePath) {
   recentFiles = [filePath, ...recentFiles.filter((p) => p !== filePath)].slice(0, RECENT_MAX);
   writeJson('recent-files.json', recentFiles);
   buildMenu();
+  updateTrayMenu();
 }
 
 function clearRecent() {
   recentFiles = [];
   writeJson('recent-files.json', recentFiles);
   buildMenu();
+  updateTrayMenu();
 }
 
 function savedBounds() {
@@ -96,6 +107,160 @@ function persistBounds() {
   saveBoundsTimer = setTimeout(() => writeJson('window-state.json', bounds), 400);
 }
 
+// ---- Global shortcut ------------------------------------------------------
+
+function shortcutFile() {
+  return readJson('shortcut.json', { shortcut: DEFAULT_SHORTCUT });
+}
+
+function loadShortcut() {
+  return shortcutFile().shortcut || DEFAULT_SHORTCUT;
+}
+
+function saveShortcut(shortcut) {
+  writeJson('shortcut.json', { shortcut });
+}
+
+function registerGlobalShortcut(shortcut) {
+  if (!shortcut) return false;
+  const ok = globalShortcut.register(shortcut, () => {
+    toggleWindow();
+  });
+  if (!ok) {
+    console.error('Failed to register global shortcut:', shortcut);
+    return false;
+  }
+  currentShortcut = shortcut;
+  saveShortcut(shortcut);
+  return true;
+}
+
+function unregisterGlobalShortcut() {
+  if (currentShortcut) {
+    try {
+      globalShortcut.unregister(currentShortcut);
+    } catch (err) {
+      console.error('Failed to unregister global shortcut:', currentShortcut, err);
+    }
+    currentShortcut = null;
+  }
+}
+
+// ---- Tray / menu-bar helpers ---------------------------------------------
+
+function scratchDir() {
+  const dir = path.join(app.getPath('userData'), 'scratch');
+  if (!fsSync.existsSync(dir)) {
+    try {
+      fsSync.mkdirSync(dir, { recursive: true });
+    } catch (err) {
+      console.error('failed to create scratch dir', err);
+    }
+  }
+  return dir;
+}
+
+function isScratchPath(filePath) {
+  return filePath && filePath.startsWith(scratchDir() + path.sep);
+}
+
+function trayIconPath() {
+  const unpacked = app.isPackaged ? path.join(process.resourcesPath, 'app.asar.unpacked') : null;
+  const candidates = process.platform === 'darwin'
+    ? [
+        unpacked && path.join(unpacked, 'assets', 'trayTemplate@2x.png'),
+        path.join(__dirname, 'assets', 'trayTemplate@2x.png'),
+        unpacked && path.join(unpacked, 'assets', 'trayTemplate.png'),
+        path.join(__dirname, 'assets', 'trayTemplate.png'),
+      ]
+    : [
+        unpacked && path.join(unpacked, 'assets', 'trayTemplate.png'),
+        path.join(__dirname, 'assets', 'trayTemplate.png'),
+      ];
+  for (const candidate of candidates) {
+    if (candidate && fsSync.existsSync(candidate)) return candidate;
+  }
+  return path.join(__dirname, 'assets', 'trayTemplate.png');
+}
+
+function createTray() {
+  if (tray) return;
+  const icon = nativeImage.createFromPath(trayIconPath());
+  if (icon.isEmpty()) {
+    console.error('Tray icon failed to load:', iconPath);
+  }
+  tray = new Tray(icon);
+  tray.setToolTip('Notepad');
+  tray.setIgnoreDoubleClickEvents(true);
+  tray.on('click', () => toggleWindow());
+  updateTrayMenu();
+}
+
+function updateTrayMenu() {
+  if (!tray) return;
+  const visible = mainWindow && mainWindow.isVisible() && !mainWindow.isMinimized();
+  const contextMenu = Menu.buildFromTemplate([
+    { label: visible ? 'Hide Notepad' : 'Show Notepad', click: () => toggleWindow() },
+    { type: 'separator' },
+    { label: 'New Tab', click: () => sendMenu('new') },
+    { label: 'Open File…', click: () => openFileDialog() },
+    { label: 'Preferences…', click: () => openSettingsPanel() },
+    { type: 'separator' },
+    { label: 'Quit', click: () => quitApp() },
+  ]);
+  tray.setContextMenu(contextMenu);
+}
+
+function showWindow() {
+  // macOS: un-hide the app in case a prior hideWindow() used app.hide() (which
+  // we do to hand focus back to the previous app). No-op if not hidden.
+  if (process.platform === 'darwin') app.show();
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    createWindow();
+  } else {
+    if (mainWindow.isMinimized()) mainWindow.restore();
+    mainWindow.show();
+    mainWindow.moveTop();
+    mainWindow.focus();
+  }
+  updateTrayMenu();
+}
+
+function hideWindow() {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    if (!mainWindow.isFullScreen() && !mainWindow.isMinimized()) {
+      writeJson('window-state.json', mainWindow.getBounds());
+    }
+    mainWindow.hide();
+  }
+  // macOS: hide the whole app so focus returns to the previously active app
+  // (Cmd+H semantics). Lets you keep typing in whatever was in front.
+  if (process.platform === 'darwin') app.hide();
+  updateTrayMenu();
+}
+
+function toggleWindow() {
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    showWindow();
+    return;
+  }
+  if (mainWindow.isVisible() && !mainWindow.isMinimized()) {
+    hideWindow();
+  } else {
+    showWindow();
+  }
+}
+
+function quitApp() {
+  isQuitting = true;
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    forceCloseWindows.add(mainWindow);
+    mainWindow.close();
+  } else {
+    app.quit();
+  }
+}
+
 function createWindow() {
   const restored = savedBounds();
   mainWindow = new BrowserWindow({
@@ -105,6 +270,14 @@ function createWindow() {
     minHeight: 350,
     ...(restored || {}),
     title: 'Notepad',
+    show: false,
+    // Minimal chrome: hide the title bar (traffic lights float over the content)
+    // and give the window a translucent vibrancy backdrop.
+    titleBarStyle: process.platform === 'darwin' ? 'hidden' : 'default',
+    trafficLightPosition: process.platform === 'darwin' ? { x: 13, y: 8 } : undefined,
+    vibrancy: process.platform === 'darwin' ? 'under-window' : undefined,
+    visualEffectState: 'active',
+    backgroundColor: process.platform === 'darwin' ? '#00000000' : undefined,
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true,
@@ -119,20 +292,37 @@ function createWindow() {
   mainWindow.loadFile(path.join(__dirname, 'renderer', 'index.html'));
 
   mainWindow.on('close', (e) => {
+    if (!mainWindow || mainWindow.isDestroyed() || forceCloseWindows.has(mainWindow)) return;
+
     if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.isFullScreen() && !mainWindow.isMinimized()) {
       writeJson('window-state.json', mainWindow.getBounds());
     }
-    if (!mainWindow || mainWindow.isDestroyed() || forceCloseWindows.has(mainWindow)) return;
-    // On macOS a plain window close (red button) should not quit the app;
-    // Windows/Linux close the window as part of quitting the app.
-    const isAppQuit = isQuitting || process.platform !== 'darwin';
+
+    if (isQuitting) {
+      // Let the renderer snapshot session, then finish quitting.
+      e.preventDefault();
+      mainWindow.webContents.send('menu', 'before-quit', { mode: 'quit' });
+      return;
+    }
+
+    // Plain close hides the menu-bar app without quitting (and returns focus
+    // to the previous app, same as a shortcut toggle-off).
     e.preventDefault();
-    mainWindow.webContents.send('menu', 'before-quit', { mode: isAppQuit ? 'quit' : 'close-window' });
+    hideWindow();
   });
 
   mainWindow.on('closed', () => {
     mainWindow = null;
     syncWatchers([]);
+    updateTrayMenu();
+  });
+
+  mainWindow.on('show', updateTrayMenu);
+  mainWindow.on('hide', updateTrayMenu);
+
+  mainWindow.once('ready-to-show', () => {
+    if (mainWindow && !mainWindow.isDestroyed() && !startHidden) mainWindow.show();
+    startHidden = false; // only suppress the very first paint (login launch)
   });
 }
 
@@ -140,6 +330,14 @@ function createWindow() {
 
 function sendMenu(action, payload) {
   if (mainWindow) mainWindow.webContents.send('menu', action, payload);
+}
+
+// Settings live in an in-window panel, so the window must be visible before we
+// tell the renderer to open it — otherwise the panel opens inside a hidden window
+// (e.g. clicking Preferences from the tray while the window is hidden).
+function openSettingsPanel() {
+  showWindow();
+  sendMenu('open-settings');
 }
 
 function buildMenu() {
@@ -153,7 +351,7 @@ function buildMenu() {
           submenu: [
             { role: 'about' },
             { type: 'separator' },
-            { label: 'Settings…', accelerator: 'CmdOrCtrl+,', click: () => sendMenu('open-settings') },
+            { label: 'Settings…', accelerator: 'CmdOrCtrl+,', click: () => openSettingsPanel() },
             { type: 'separator' },
             { role: 'hide' },
             { role: 'hideOthers' },
@@ -168,7 +366,7 @@ function buildMenu() {
       submenu: [
         ...(!isMac
           ? [
-              { label: 'Settings…', accelerator: 'CmdOrCtrl+,', click: () => sendMenu('open-settings') },
+              { label: 'Settings…', accelerator: 'CmdOrCtrl+,', click: () => openSettingsPanel() },
               { type: 'separator' },
             ]
           : []),
@@ -192,10 +390,6 @@ function buildMenu() {
         },
         { label: 'Quick Open…', accelerator: 'CmdOrCtrl+P', click: () => sendMenu('quick-open') },
         { label: 'Reopen Closed Tab', accelerator: 'CmdOrCtrl+Shift+N', click: () => sendMenu('reopen-tab') },
-        { type: 'separator' },
-        { label: 'Save', accelerator: 'CmdOrCtrl+S', click: () => sendMenu('save') },
-        { label: 'Save As…', accelerator: 'CmdOrCtrl+Shift+S', click: () => sendMenu('save-as') },
-        { label: 'Save All', accelerator: 'CmdOrCtrl+Alt+S', click: () => sendMenu('save-all') },
         { type: 'separator' },
         { label: 'Reload from Disk', click: () => sendMenu('reload-from-disk') },
         { label: 'Reveal in Finder', click: () => sendMenu('reveal-in-finder') },
@@ -232,6 +426,12 @@ function buildMenu() {
         { type: 'separator' },
         { label: 'Toggle Comment', accelerator: 'CmdOrCtrl+/', click: () => sendMenu('toggle-comment') },
         { type: 'separator' },
+        { label: 'Bold', accelerator: 'CmdOrCtrl+B', click: () => sendMenu('format-bold') },
+        { label: 'Italic', accelerator: 'CmdOrCtrl+I', click: () => sendMenu('format-italic') },
+        { label: 'Bulleted List', accelerator: 'CmdOrCtrl+Shift+8', click: () => sendMenu('list-bullet') },
+        { label: 'Numbered List', accelerator: 'CmdOrCtrl+Shift+7', click: () => sendMenu('list-number') },
+        { label: 'Checklist', accelerator: 'CmdOrCtrl+Shift+9', click: () => sendMenu('toggle-checkbox') },
+        { type: 'separator' },
         { label: 'UPPERCASE', click: () => sendMenu('case-upper') },
         { label: 'lowercase', click: () => sendMenu('case-lower') },
         { label: 'Title Case', click: () => sendMenu('case-title') },
@@ -267,6 +467,7 @@ function buildMenu() {
         { label: 'Toggle Word Wrap', accelerator: 'CmdOrCtrl+Alt+W', click: () => sendMenu('toggle-word-wrap') },
         { label: 'Toggle Markdown Preview', accelerator: 'CmdOrCtrl+Shift+M', click: () => sendMenu('toggle-preview') },
         { label: 'Toggle Split View', accelerator: 'CmdOrCtrl+\\', click: () => sendMenu('toggle-split') },
+        { label: 'Toggle Zen Mode', accelerator: 'CmdOrCtrl+.', click: () => sendMenu('toggle-zen') },
         { type: 'separator' },
         {
           label: 'Indentation',
@@ -322,6 +523,7 @@ async function openFileDialog() {
     properties: ['openFile', 'multiSelections'],
   });
   if (canceled) return;
+  showWindow();
   for (const filePath of filePaths) {
     await readAndSend(filePath);
   }
@@ -447,6 +649,7 @@ ipcMain.handle('read-file-truncated', async (_evt, filePath) => {
   }
 });
 
+// Legacy manual save APIs kept for compatibility; the renderer now uses autosave.
 ipcMain.handle('save-file', async (_evt, { path: filePath, content }) => {
   let target = filePath;
   try {
@@ -490,6 +693,43 @@ ipcMain.handle('save-file-as', async (_evt, { content, defaultPath }) => {
   }
 });
 
+// ---- Autosave ------------------------------------------------------------
+
+async function nextScratchPath() {
+  const dir = scratchDir();
+  let n = 1;
+  while (true) {
+    const candidate = path.join(dir, `Untitled ${n}.txt`);
+    try {
+      await fs.access(candidate, fsSync.constants.F_OK);
+      n++;
+    } catch {
+      return candidate;
+    }
+  }
+}
+
+ipcMain.handle('autosave', async (_evt, { path: filePath, content, eol, trim }) => {
+  let target = filePath;
+  try {
+    if (!target) {
+      target = await nextScratchPath();
+    }
+    pendingWrites.add(target);
+    const disk = contentForDisk(content || '', { eol: eol || 'LF', trim: !!trim });
+    await fs.writeFile(target, disk, 'utf8');
+    if (!filePath) addRecent(target);
+    return { path: target, ok: true };
+  } catch (err) {
+    console.error('autosave failed for', target, err);
+    return { path: target, ok: false, error: err.message };
+  } finally {
+    setTimeout(() => pendingWrites.delete(target), 300);
+  }
+});
+
+// ---- Confirmation dialogs (still used sparingly) -------------------------
+
 ipcMain.handle('confirm-unsaved', async (_evt, { name }) => {
   const { response } = await dialog.showMessageBox(mainWindow, {
     type: 'warning',
@@ -529,6 +769,8 @@ ipcMain.handle('confirm-file-changed', async (_evt, { name }) => {
   return response;
 });
 
+// ---- Session persistence -------------------------------------------------
+
 ipcMain.on('save-session', (_evt, session) => {
   persistSession(session);
 });
@@ -538,6 +780,51 @@ ipcMain.handle('save-session-await', (_evt, session) => {
 });
 
 ipcMain.handle('get-recent-files', () => recentFiles.slice());
+
+ipcMain.handle('get-global-shortcut', () => {
+  return currentShortcut || loadShortcut();
+});
+
+ipcMain.handle('set-global-shortcut', (_evt, shortcut) => {
+  const trimmed = String(shortcut || '').trim();
+  if (!trimmed) return { ok: false, error: 'Shortcut cannot be empty' };
+  const previous = currentShortcut || loadShortcut();
+  unregisterGlobalShortcut();
+  if (registerGlobalShortcut(trimmed)) {
+    return { ok: true, shortcut: trimmed };
+  }
+  // Restore the previous shortcut if the new one fails.
+  registerGlobalShortcut(previous);
+  return { ok: false, error: 'Shortcut is already taken or invalid' };
+});
+
+ipcMain.handle('get-open-at-login', () => app.getLoginItemSettings().openAtLogin);
+
+ipcMain.handle('set-open-at-login', (_evt, enabled) => {
+  const openAtLogin = !!enabled;
+  // openAsHidden so it starts silently in the menu bar, not with a window popped.
+  app.setLoginItemSettings({ openAtLogin, openAsHidden: openAtLogin });
+  return app.getLoginItemSettings().openAtLogin;
+});
+
+async function ensureScratchFiles(session) {
+  if (!session || !Array.isArray(session.tabs)) return;
+  const dir = scratchDir();
+  for (const tab of session.tabs) {
+    if (!tab.path || !tab.path.startsWith(dir + path.sep)) continue;
+    try {
+      await fs.access(tab.path);
+    } catch {
+      try {
+        await fs.writeFile(tab.path, tab.content || '', 'utf8');
+      } catch (err) {
+        console.error('failed to recreate scratch file', tab.path, err);
+      }
+    }
+  }
+}
+
+// ---- Misc IPC ------------------------------------------------------------
 
 ipcMain.on('reveal-in-finder', (_evt, filePath) => {
   if (filePath) shell.showItemInFolder(filePath);
@@ -601,6 +888,7 @@ const pendingOpenFiles = [];
 app.on('open-file', (event, filePath) => {
   event.preventDefault();
   if (mainWindow && mainWindow.webContents) {
+    showWindow();
     readAndSend(filePath);
   } else {
     pendingOpenFiles.push(filePath);
@@ -609,9 +897,11 @@ app.on('open-file', (event, filePath) => {
 
 // ---- App lifecycle -------------------------------------------------------
 
-app.whenReady().then(() => {
+app.whenReady().then(async () => {
   recentFiles = readJson('recent-files.json', []);
   const session = readJson('session.json', {});
+
+  await ensureScratchFiles(session);
 
   // Custom protocol for Markdown local images. Path must be under an allowed root
   // (directory of an open file) so previews cannot read arbitrary filesystem paths.
@@ -641,8 +931,21 @@ app.whenReady().then(() => {
     }
   });
 
+  if (process.platform === 'darwin') {
+    app.dock.hide();
+    startHidden = app.getLoginItemSettings().wasOpenedAtLogin;
+  }
+
   buildMenu();
   createWindow();
+  createTray();
+  if (!startHidden) showWindow();
+
+  const initialShortcut = loadShortcut();
+  if (!registerGlobalShortcut(initialShortcut)) {
+    // Fall back to the default if the saved shortcut is unavailable.
+    registerGlobalShortcut(DEFAULT_SHORTCUT);
+  }
 
   mainWindow.webContents.once('did-finish-load', () => {
     mainWindow.webContents.send('restore-session', session && typeof session === 'object' ? session : {});
@@ -659,7 +962,7 @@ app.whenReady().then(() => {
   });
 
   app.on('activate', () => {
-    if (BrowserWindow.getAllWindows().length === 0) createWindow();
+    showWindow();
   });
 });
 
@@ -668,5 +971,9 @@ app.on('before-quit', () => {
 });
 
 app.on('window-all-closed', () => {
-  if (process.platform !== 'darwin' || isQuitting) app.quit();
+  if (process.platform !== 'darwin') app.quit();
+});
+
+app.on('will-quit', () => {
+  globalShortcut.unregisterAll();
 });

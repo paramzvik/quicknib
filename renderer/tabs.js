@@ -202,6 +202,17 @@ class TabStore {
     this._render();
   }
 
+  assignScratchPath(id, scratchPath) {
+    const tab = this.tabs.find((t) => t.id === id);
+    if (!tab) return;
+    tab.path = scratchPath;
+    tab.name = basename(scratchPath);
+    if (!tab.langOverride) {
+      tab.language = languageForPath(scratchPath);
+    }
+    this._render();
+  }
+
   dirtyTabs() {
     return this.tabs.filter((t) => t.dirty);
   }
