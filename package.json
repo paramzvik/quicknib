@@ -1,6 +1,6 @@
 {
   "name": "quicknib",
-  "version": "1.0.2",
+  "version": "1.0.3",
   "description": "A macOS notepad with syntax highlighting by file extension",
   "author": "QuickNib",
   "license": "MIT",
@@ -36,6 +36,7 @@
       "assets/trayTemplate@2x.png",
       "native/ocr"
     ],
+    "afterSign": "scripts/afterSign.js",
     "mac": {
       "identity": null,
       "category": "public.app-category.developer-tools",
