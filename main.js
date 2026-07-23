@@ -350,7 +350,7 @@ function openSettingsPanel() {
 // install an update (it hard-requires a signed app). This only checks GitHub
 // Releases for a newer version and points the user at the release page.
 
-const RELEASES_URL = 'https://github.com/paramzvik/notepad-macos/releases/latest';
+const RELEASES_URL = 'https://github.com/paramzvik/quicknib/releases/latest';
 autoUpdater.autoDownload = false;
 autoUpdater.autoInstallOnAppQuit = false;
 
