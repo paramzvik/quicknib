@@ -1,4 +1,4 @@
-# Notepad
+# QuickNib
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
@@ -10,7 +10,7 @@ Built with **Electron** + **CodeMirror 6**. Apple Silicon (arm64) DMG out of the
 
 ## Installing the app
 
-Download the latest `Notepad-<version>-arm64.dmg` from [Releases](../../releases), open it, and drag **Notepad** into your **Applications** folder.
+Download the latest `QuickNib-<version>-arm64.dmg` from [Releases](../../releases), open it, and drag **QuickNib** into your **Applications** folder.
 
 > The provided build is **Apple Silicon (arm64)** only. For an Intel or universal build, see [Building](#building) below.
 
@@ -19,12 +19,12 @@ Download the latest `Notepad-<version>-arm64.dmg` from [Releases](../../releases
 - **Right-click** the app → **Open** → **Open** in the dialog. (Only needed once.)
 - _Or_ run in Terminal:
   ```bash
-  xattr -cr /Applications/Notepad.app
+  xattr -cr /Applications/QuickNib.app
   ```
 
 After that it launches normally.
 
-Double-clicking a supported file in Finder with Notepad set as the default opener also works.
+Double-clicking a supported file in Finder with QuickNib set as the default opener also works.
 
 ---
 
@@ -99,7 +99,7 @@ npm run dist       # build the .dmg into dist/
 
 ### Building
 
-`npm run dist` produces `dist/Notepad-<version>-arm64.dmg`.
+`npm run dist` produces `dist/QuickNib-<version>-arm64.dmg`.
 
 - **Intel:** change the `dist` script and `mac.target.arch` in `package.json` to `x64`.
 - **Universal (Intel + Apple Silicon):** use `universal`.

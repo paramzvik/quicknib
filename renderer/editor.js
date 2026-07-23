@@ -10,6 +10,7 @@ const {
   StateEffect,
   RangeSet,
 } = require('@codemirror/state');
+const { pickImageItem } = require('./clipboard.js');
 const {
   EditorView,
   keymap,
@@ -237,7 +238,7 @@ function fontTheme(px) {
   });
 }
 
-function baseExtensions(onChange, onCursor, onBookmarksChange) {
+function baseExtensions(onChange, onCursor, onBookmarksChange, onImagePaste) {
   return [
     lineNumbers(),
     highlightActiveLineGutter(),
@@ -294,6 +295,17 @@ function baseExtensions(onChange, onCursor, onBookmarksChange) {
         onBookmarksChange([...update.state.field(bookmarksField)].sort((a, b) => a - b));
       }
     }),
+    EditorView.domEventHandlers({
+      paste(event) {
+        if (!onImagePaste) return false;
+        const item = pickImageItem(event.clipboardData && event.clipboardData.items);
+        if (!item) return false;
+        event.preventDefault();
+        const file = item.getAsFile();
+        if (file) onImagePaste(file);
+        return true;
+      },
+    }),
   ];
 }
 
@@ -317,7 +329,7 @@ function jumpBookmark(view, dir) {
 }
 
 class Editor {
-  constructor(parent, { onChange, onCursor, onBookmarksChange, dark, fontSize, wordWrap, indent }) {
+  constructor(parent, { onChange, onCursor, onBookmarksChange, onImagePaste, dark, fontSize, wordWrap, indent }) {
     this.onChange = onChange;
     this.onCursor = onCursor;
     this.onBookmarksChange = onBookmarksChange;
@@ -329,7 +341,7 @@ class Editor {
     const state = EditorState.create({
       doc: '',
       extensions: [
-        ...baseExtensions(onChange, onCursor, onBookmarksChange),
+        ...baseExtensions(onChange, onCursor, onBookmarksChange, onImagePaste),
         languageConf.of([]),
         themeConf.of(dark ? oneDark : []),
         fontConf.of(fontTheme(fontSize)),

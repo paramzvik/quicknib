@@ -23,6 +23,7 @@ contextBridge.exposeInMainWorld('api', {
   confirmFileChanged: (payload) => ipcRenderer.invoke('confirm-file-changed', payload),
   readFile: (filePath) => ipcRenderer.invoke('read-file', filePath),
   readFileTruncated: (filePath) => ipcRenderer.invoke('read-file-truncated', filePath),
+  ocrImage: (bytes) => ipcRenderer.invoke('ocr-image', bytes),
   watchFiles: (paths) => ipcRenderer.send('watch-files', paths),
   saveSession: (session) => ipcRenderer.send('save-session', session),
   saveSessionAwait: (session) => ipcRenderer.invoke('save-session-await', session),

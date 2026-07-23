@@ -26,6 +26,7 @@ const DEFAULT_PREFS = {
   trimOnSave: false,
   restoreSession: true,
   zenMode: false, // hide tab bar + status bar for a distraction-free view
+  autoHideTabBar: false, // tab bar stays hidden, reveals on hover near the top
 };
 
 function loadPrefs() {
@@ -71,6 +72,7 @@ function resolveDark(mode) {
 
 // ---- DOM refs ----
 const tabBar = document.getElementById('tab-bar');
+const tabHotzone = document.getElementById('tab-hotzone');
 const editorHost = document.getElementById('editor');
 const editorSplitHost = document.getElementById('editor-split');
 const splitPane = document.getElementById('split-pane');
@@ -115,6 +117,24 @@ function updateStatsText(content) {
   lastStatsText = `${lines} lines · ${words} words · ${chars} chars`;
 }
 
+// Pasted an image: OCR it (macOS Vision, via main process) and insert the
+// recognized text in its place.
+async function ocrAndInsert(targetEditor, file) {
+  statusExtra.textContent = 'Recognizing…';
+  try {
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    const res = await window.api.ocrImage(bytes);
+    if (res.ok) {
+      targetEditor.insertText(res.text);
+      statusExtra.textContent = res.text ? '' : 'No text found in image';
+    } else {
+      statusExtra.textContent = `OCR failed: ${res.error}`;
+    }
+  } catch (err) {
+    statusExtra.textContent = `OCR failed: ${err.message}`;
+  }
+}
+
 // ---- primary editor ----
 const editor = new Editor(editorHost, {
   dark: isDark,
@@ -145,6 +165,7 @@ const editor = new Editor(editorHost, {
   onBookmarksChange: (lines) => {
     if (store.active) store.setBookmarks(store.active.id, lines);
   },
+  onImagePaste: (file) => ocrAndInsert(editor, file),
 });
 
 // Secondary editor (lazy-created when split opens)
@@ -174,6 +195,7 @@ function ensureSplitEditor() {
     onBookmarksChange: (lines) => {
       if (splitTabId != null) store.setBookmarks(splitTabId, lines);
     },
+    onImagePaste: (file) => ocrAndInsert(splitEditor, file),
   });
   return splitEditor;
 }
@@ -355,17 +377,29 @@ previewEl.addEventListener('change', (e) => {
 
 // ---- minimal chrome: auto-hide tab bar (1 tab) + Zen mode ----
 let zenMode = !!prefs.zenMode;
+let autoHideTabBar = !!prefs.autoHideTabBar;
 
 function updateChromeVisibility() {
   // Tab bar hides in Zen mode or when there's nothing to switch between.
   tabBar.classList.toggle('hidden', zenMode || store.tabs.length <= 1);
   // Status bar stays visible normally; Zen mode hides it too.
   statusBar.classList.toggle('hidden', zenMode);
+  // Auto-hide: tab bar floats over the editor, revealed by hovering the top edge.
+  tabBar.classList.toggle('auto-hide', autoHideTabBar && !zenMode);
+  tabHotzone.classList.toggle('hidden', !autoHideTabBar || zenMode || store.tabs.length <= 1);
 }
 
 function toggleZenMode() {
   zenMode = !zenMode;
   prefs.zenMode = zenMode;
+  savePrefs(prefs);
+  updateChromeVisibility();
+  editor.focus();
+}
+
+function toggleAutoHideTabBar() {
+  autoHideTabBar = !autoHideTabBar;
+  prefs.autoHideTabBar = autoHideTabBar;
   savePrefs(prefs);
   updateChromeVisibility();
   editor.focus();
@@ -417,13 +451,13 @@ function updateStatus(tab) {
     statusPos.textContent = '';
     statusChars.textContent = '';
     statusExtra.textContent = '';
-    document.title = 'Notepad';
+    document.title = 'QuickNib';
     return;
   }
   statusLang.textContent = displayName(tab.language) + (tab.langOverride ? ' *' : '');
   statusEol.textContent = `UTF-8  ${tab.eol || 'LF'}`;
   statusExtra.textContent = tab.truncated ? 'truncated' : '';
-  document.title = (tab.dirty ? '● ' : '') + tab.name + ' — Notepad';
+  document.title = (tab.dirty ? '● ' : '') + tab.name + ' — QuickNib';
 }
 
 function switchTo(id) {
@@ -1308,6 +1342,9 @@ window.api.onMenu((action, payload) => {
       break;
     case 'toggle-zen':
       toggleZenMode();
+      break;
+    case 'toggle-auto-hide-tabbar':
+      toggleAutoHideTabBar();
       break;
     case 'case-upper':
       applyCase(toUpperCase);

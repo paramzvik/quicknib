@@ -147,6 +147,36 @@ body {
   display: none;
 }
 
+/* Auto-hide tab bar: floats over the editor instead of pushing it down,
+   stays off-screen until the hotzone (or the bar itself) is hovered. */
+#tab-hotzone {
+  position: absolute;
+  top: 28px; /* below #titlebar-drag */
+  left: 0;
+  right: 0;
+  height: 8px;
+  z-index: 5;
+}
+
+#tab-hotzone.hidden {
+  display: none;
+}
+
+#tab-bar.auto-hide {
+  position: absolute;
+  top: 28px;
+  left: 0;
+  right: 0;
+  z-index: 10;
+  transform: translateY(-100%);
+  transition: transform 0.12s ease-out;
+}
+
+#tab-hotzone:hover ~ #tab-bar.auto-hide,
+#tab-bar.auto-hide:hover {
+  transform: translateY(0);
+}
+
 #editor,
 #editor-split {
   flex: 1;

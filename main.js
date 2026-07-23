@@ -4,6 +4,10 @@ const { app, BrowserWindow, Menu, dialog, ipcMain, shell, screen, protocol, nati
 const fs = require('fs').promises;
 const fsSync = require('fs');
 const path = require('path');
+const os = require('os');
+const crypto = require('crypto');
+const { execFile } = require('child_process');
+const { autoUpdater } = require('electron-updater');
 const { contentForDisk } = require('./renderer/textops.js');
 
 let mainWindow = null;
@@ -190,7 +194,7 @@ function createTray() {
     console.error('Tray icon failed to load:', iconPath);
   }
   tray = new Tray(icon);
-  tray.setToolTip('Notepad');
+  tray.setToolTip('QuickNib');
   tray.setIgnoreDoubleClickEvents(true);
   tray.on('click', () => toggleWindow());
   updateTrayMenu();
@@ -200,11 +204,12 @@ function updateTrayMenu() {
   if (!tray) return;
   const visible = mainWindow && mainWindow.isVisible() && !mainWindow.isMinimized();
   const contextMenu = Menu.buildFromTemplate([
-    { label: visible ? 'Hide Notepad' : 'Show Notepad', click: () => toggleWindow() },
+    { label: visible ? 'Hide QuickNib' : 'Show QuickNib', click: () => toggleWindow() },
     { type: 'separator' },
     { label: 'New Tab', click: () => sendMenu('new') },
     { label: 'Open File…', click: () => openFileDialog() },
     { label: 'Preferences…', click: () => openSettingsPanel() },
+    { label: 'Check for Updates…', click: () => checkForUpdates(true) },
     { type: 'separator' },
     { label: 'Quit', click: () => quitApp() },
   ]);
@@ -269,7 +274,7 @@ function createWindow() {
     minWidth: 500,
     minHeight: 350,
     ...(restored || {}),
-    title: 'Notepad',
+    title: 'QuickNib',
     show: false,
     // Minimal chrome: hide the title bar (traffic lights float over the content)
     // and give the window a translucent vibrancy backdrop.
@@ -340,6 +345,48 @@ function openSettingsPanel() {
   sendMenu('open-settings');
 }
 
+// ---- Update checks ---------------------------------------------------------
+// No code signing/notarization set up, so macOS's Squirrel.Mac can't silently
+// install an update (it hard-requires a signed app). This only checks GitHub
+// Releases for a newer version and points the user at the release page.
+
+const RELEASES_URL = 'https://github.com/paramzvik/notepad-macos/releases/latest';
+autoUpdater.autoDownload = false;
+autoUpdater.autoInstallOnAppQuit = false;
+
+let manualUpdateCheck = false;
+
+function checkForUpdates(manual) {
+  if (!app.isPackaged) {
+    if (manual) dialog.showMessageBox(mainWindow, { message: 'Update checks only run in the packaged app.' });
+    return;
+  }
+  manualUpdateCheck = manual;
+  autoUpdater.checkForUpdates().catch((err) => console.error('checkForUpdates failed', err));
+}
+
+autoUpdater.on('update-available', async (info) => {
+  const { response } = await dialog.showMessageBox(mainWindow, {
+    type: 'info',
+    buttons: ['View Release', 'Later'],
+    defaultId: 0,
+    message: `QuickNib ${info.version} is available (you have ${app.getVersion()}).`,
+    detail: 'Opens the GitHub release page — download and reinstall to update.',
+  });
+  if (response === 0) shell.openExternal(RELEASES_URL);
+});
+
+autoUpdater.on('update-not-available', () => {
+  if (manualUpdateCheck) {
+    dialog.showMessageBox(mainWindow, { message: "You're up to date.", detail: `QuickNib ${app.getVersion()}` });
+  }
+});
+
+autoUpdater.on('error', (err) => {
+  console.error('autoUpdater error', err);
+  if (manualUpdateCheck) dialog.showErrorBox('Update check failed', err.message);
+});
+
 function buildMenu() {
   const isMac = process.platform === 'darwin';
   const isDev = !app.isPackaged;
@@ -352,6 +399,7 @@ function buildMenu() {
             { role: 'about' },
             { type: 'separator' },
             { label: 'Settings…', accelerator: 'CmdOrCtrl+,', click: () => openSettingsPanel() },
+            { label: 'Check for Updates…', click: () => checkForUpdates(true) },
             { type: 'separator' },
             { role: 'hide' },
             { role: 'hideOthers' },
@@ -468,6 +516,7 @@ function buildMenu() {
         { label: 'Toggle Markdown Preview', accelerator: 'CmdOrCtrl+Shift+M', click: () => sendMenu('toggle-preview') },
         { label: 'Toggle Split View', accelerator: 'CmdOrCtrl+\\', click: () => sendMenu('toggle-split') },
         { label: 'Toggle Zen Mode', accelerator: 'CmdOrCtrl+.', click: () => sendMenu('toggle-zen') },
+        { label: 'Auto-Hide Tab Bar', accelerator: 'CmdOrCtrl+Shift+.', click: () => sendMenu('toggle-auto-hide-tabbar') },
         { type: 'separator' },
         {
           label: 'Indentation',
@@ -646,6 +695,39 @@ ipcMain.handle('read-file-truncated', async (_evt, filePath) => {
     }
   } catch (err) {
     return { error: err.message };
+  }
+});
+
+// ---- OCR (paste-an-image) -------------------------------------------------
+
+function ocrBinaryPath() {
+  const unpacked = app.isPackaged ? path.join(process.resourcesPath, 'app.asar.unpacked') : null;
+  const candidates = [
+    unpacked && path.join(unpacked, 'native', 'ocr'),
+    path.join(__dirname, 'native', 'ocr'),
+  ];
+  for (const candidate of candidates) {
+    if (candidate && fsSync.existsSync(candidate)) return candidate;
+  }
+  return path.join(__dirname, 'native', 'ocr');
+}
+
+ipcMain.handle('ocr-image', async (_evt, bytes) => {
+  const tmpPath = path.join(os.tmpdir(), `notepad-ocr-${crypto.randomUUID()}.png`);
+  try {
+    await fs.writeFile(tmpPath, Buffer.from(bytes));
+    const text = await new Promise((resolve, reject) => {
+      execFile(ocrBinaryPath(), [tmpPath], { timeout: 15000 }, (err, stdout, stderr) => {
+        if (err) reject(new Error(stderr || err.message));
+        else resolve(stdout.trim());
+      });
+    });
+    return { ok: true, text };
+  } catch (err) {
+    console.error('ocr-image failed', err);
+    return { ok: false, error: err.message };
+  } finally {
+    fs.unlink(tmpPath).catch(() => {});
   }
 });
 
@@ -902,6 +984,9 @@ app.whenReady().then(async () => {
   const session = readJson('session.json', {});
 
   await ensureScratchFiles(session);
+
+  checkForUpdates(false);
+  setInterval(() => checkForUpdates(false), 4 * 60 * 60 * 1000);
 
   // Custom protocol for Markdown local images. Path must be under an allowed root
   // (directory of an open file) so previews cannot read arbitrary filesystem paths.
