@@ -1,6 +1,6 @@
 {
   "name": "quicknib",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "description": "A macOS notepad with syntax highlighting by file extension",
   "author": "QuickNib",
   "license": "MIT",
