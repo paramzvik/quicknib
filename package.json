@@ -1,6 +1,6 @@
 {
   "name": "quicknib",
-  "version": "1.0.3",
+  "version": "1.1.0",
   "description": "A macOS notepad with syntax highlighting by file extension",
   "author": "QuickNib",
   "license": "MIT",
@@ -8,8 +8,8 @@
   "scripts": {
     "start": "npm run build:renderer && npm run build:ocr && npm run build:auth && electron .",
     "build:renderer": "esbuild renderer/app.js --bundle --outdir=renderer/build --format=esm --splitting --minify --target=safari17 --loader:.js=jsx",
-    "build:ocr": "swiftc -O native/ocr.swift -o native/ocr",
-    "build:auth": "swiftc -O native/auth.swift -o native/auth",
+    "build:ocr": "swiftc -O -target arm64-apple-macos11 native/ocr.swift -o native/ocr",
+    "build:auth": "swiftc -O -target arm64-apple-macos11 native/auth.swift -o native/auth",
     "test": "node --test \"test/**/*.test.js\"",
     "dist": "npm run build:renderer && npm run build:ocr && npm run build:auth && electron-builder --mac --arm64"
   },
