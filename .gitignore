@@ -6,3 +6,4 @@ native/ocr
 *.dmg
 .DS_Store
 .tokensave/
+native/auth

@@ -10,6 +10,9 @@ contextBridge.exposeInMainWorld('api', {
   onFileChanged: (cb) => ipcRenderer.on('file-changed', (_e, path) => cb(path)),
   onNativeThemeUpdated: (cb) =>
     ipcRenderer.on('native-theme-updated', (_e, info) => cb(info)),
+  onLockState: (cb) => ipcRenderer.on('lock-state', (_e, state) => cb(state)),
+  requestUnlock: () => ipcRenderer.invoke('request-unlock'),
+  deleteNote: (payload) => ipcRenderer.invoke('delete-note', payload),
 
   saveFile: (payload) => ipcRenderer.invoke('save-file', payload),
   saveFileAs: (payload) => ipcRenderer.invoke('save-file-as', payload),

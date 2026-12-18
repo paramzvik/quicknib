@@ -106,11 +106,20 @@ class TabStore {
     this._render();
   }
 
-  close(id) {
+  // Delete Note: close without remembering, and drop any earlier closed copies of
+  // the same file so Reopen Closed Tab cannot bring a deleted note back.
+  discard(id) {
+    const tab = this.tabs.find((t) => t.id === id);
+    if (!tab) return;
+    if (tab.path) this.closedStack = this.closedStack.filter((c) => c.path !== tab.path);
+    this.close(id, { remember: false });
+  }
+
+  close(id, { remember = true } = {}) {
     const idx = this.tabs.findIndex((t) => t.id === id);
     if (idx === -1) return;
     const [removed] = this.tabs.splice(idx, 1);
-    if (removed && (removed.path || removed.content)) {
+    if (remember && removed && (removed.path || removed.content)) {
       this.closedStack.push({ ...removed, index: idx, bookmarks: [...(removed.bookmarks || [])] });
       if (this.closedStack.length > 20) this.closedStack.shift();
     }

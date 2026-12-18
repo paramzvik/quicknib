@@ -2,6 +2,7 @@
 
 const { Editor } = require('./editor.js');
 const { TabStore } = require('./tabs.js');
+const { isDeleteNoteShortcut } = require('./keys.js');
 const { displayName, LANGUAGES } = require('./languages.js');
 const {
   convertLineEndings,
@@ -618,7 +619,19 @@ function scheduleAutosave(tab) {
   );
 }
 
-async function autosaveTab(id) {
+// In-flight autosaves by tab id, so Delete Note can wait for one to finish
+// (an untitled tab's first autosave creates its scratch file).
+const autosaveInFlight = new Map();
+
+function autosaveTab(id) {
+  const p = writeTabToDisk(id).finally(() => {
+    if (autosaveInFlight.get(id) === p) autosaveInFlight.delete(id);
+  });
+  autosaveInFlight.set(id, p);
+  return p;
+}
+
+async function writeTabToDisk(id) {
   const tab = store.tabs.find((t) => t.id === id);
   if (!tab || !tab.dirty) return;
   const content = diskContentForTab(tab);
@@ -669,6 +682,47 @@ async function closeTab(id) {
   }
   store.close(id);
   return true;
+}
+
+// Delete Note (⇧⌘⌫). Main decides: scratch notes go to the Trash after a
+// confirm; any other file just closes like ⌘W.
+let deleteInProgress = false;
+
+async function deleteActiveNote() {
+  if (deleteInProgress) return; // key repeat or menu + key: one dialog only
+  deleteInProgress = true;
+  try {
+    await deleteActiveNoteOnce();
+  } finally {
+    deleteInProgress = false;
+  }
+}
+
+async function deleteActiveNoteOnce() {
+  const tab = store.active;
+  if (!tab) return;
+  const id = tab.id;
+  const stopAutosave = () => {
+    clearTimeout(autosaveTimers.get(id));
+    autosaveTimers.delete(id);
+  };
+  stopAutosave();
+  await autosaveInFlight.get(id); // its path may change from null to a scratch file
+  const current = store.tabs.find((t) => t.id === id);
+  if (!current) return;
+  const res = await window.api.deleteNote({ path: current.path, name: current.name });
+  const action = res && res.action;
+  if (action === 'close') {
+    await closeTab(id);
+    return;
+  }
+  if (action !== 'deleted') {
+    if (current.dirty) scheduleAutosave(current); // cancelled or failed: keep it safe
+    return;
+  }
+  stopAutosave();
+  store.discard(id);
+  saveSessionNow(); // so startup never recreates the deleted file from the session
 }
 
 // Quit / close-window flow: no prompts — everything is autosaved.
@@ -1286,6 +1340,19 @@ quickOpenOverlay.addEventListener('click', (e) => {
   if (e.target === quickOpenOverlay) closeQuickOpen();
 });
 
+// Capture phase so this runs before the editor turns the key into a text edit.
+document.addEventListener(
+  'keydown',
+  (e) => {
+    if (!isDeleteNoteShortcut(e)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    if (!lockScreen.classList.contains('hidden')) return;
+    deleteActiveNote();
+  },
+  true
+);
+
 document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape') {
     if (!settingsOverlay.classList.contains('hidden')) closeSettings();
@@ -1309,6 +1376,9 @@ window.api.onMenu((action, payload) => {
       break;
     case 'close-tab':
       if (store.active) closeTab(store.active.id);
+      break;
+    case 'delete-note':
+      deleteActiveNote();
       break;
     case 'find':
       editor.openFind();
@@ -1539,10 +1609,40 @@ window.addEventListener('drop', (e) => {
   }
 });
 
-setTimeout(() => {
-  if (!started) {
-    started = true;
-    newTab();
-    editor.focus();
+// ---- lock screen ----
+const lockScreen = document.getElementById('lock-screen');
+const lockUnlock = document.getElementById('lock-unlock');
+const lockMessage = document.getElementById('lock-message');
+let fallbackArmed = false;
+
+lockUnlock.addEventListener('click', async () => {
+  lockUnlock.disabled = true;
+  try {
+    await window.api.requestUnlock();
+  } finally {
+    lockUnlock.disabled = false;
   }
-}, 600);
+});
+
+window.api.onLockState(({ locked, message }) => {
+  lockScreen.classList.toggle('hidden', !locked);
+  lockMessage.textContent = message || '';
+  if (locked) {
+    // Move keyboard focus off the editor so typing can't edit a hidden note.
+    lockUnlock.focus();
+    return;
+  }
+  editor.focus();
+  // Main sends the saved session right after the first unlock; if none
+  // arrives, start with a blank tab.
+  if (!fallbackArmed) {
+    fallbackArmed = true;
+    setTimeout(() => {
+      if (!started) {
+        started = true;
+        newTab();
+        editor.focus();
+      }
+    }, 600);
+  }
+});

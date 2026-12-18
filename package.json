@@ -6,11 +6,12 @@
   "license": "MIT",
   "main": "main.js",
   "scripts": {
-    "start": "npm run build:renderer && npm run build:ocr && electron .",
+    "start": "npm run build:renderer && npm run build:ocr && npm run build:auth && electron .",
     "build:renderer": "esbuild renderer/app.js --bundle --outdir=renderer/build --format=esm --splitting --minify --target=safari17 --loader:.js=jsx",
     "build:ocr": "swiftc -O native/ocr.swift -o native/ocr",
+    "build:auth": "swiftc -O native/auth.swift -o native/auth",
     "test": "node --test \"test/**/*.test.js\"",
-    "dist": "npm run build:renderer && npm run build:ocr && electron-builder --mac --arm64"
+    "dist": "npm run build:renderer && npm run build:ocr && npm run build:auth && electron-builder --mac --arm64"
   },
   "build": {
     "appId": "com.quicknib.app",
@@ -19,6 +20,8 @@
       "main.js",
       "preload.js",
       "pathguard.js",
+      "notecrypto.js",
+      "windowstate.js",
       "renderer/index.html",
       "renderer/styles.css",
       "renderer/build/**/*",
@@ -27,7 +30,8 @@
       "assets/icon.png",
       "assets/trayTemplate.png",
       "assets/trayTemplate@2x.png",
-      "native/ocr"
+      "native/ocr",
+      "native/auth"
     ],
     "directories": {
       "output": "dist"
@@ -35,7 +39,8 @@
     "asarUnpack": [
       "assets/trayTemplate.png",
       "assets/trayTemplate@2x.png",
-      "native/ocr"
+      "native/ocr",
+      "native/auth"
     ],
     "afterSign": "scripts/afterSign.js",
     "mac": {

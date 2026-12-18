@@ -105,6 +105,15 @@
     </div>
   </div>
 
+  <!-- Shown until main confirms Touch ID / password; visible by default so notes never flash. -->
+  <div id="lock-screen" role="dialog" aria-label="QuickNib is locked">
+    <div id="lock-panel">
+      <div id="lock-title">QuickNib is locked</div>
+      <button id="lock-unlock" type="button">Unlock with Touch ID</button>
+      <div id="lock-message" aria-live="polite"></div>
+    </div>
+  </div>
+
   <script type="module" src="build/app.js"></script>
 </body>
 </html>

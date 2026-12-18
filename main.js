@@ -9,6 +9,8 @@ const crypto = require('crypto');
 const { execFile } = require('child_process');
 const { contentForDisk } = require('./renderer/textops.js');
 const { resolveUnderRoot } = require('./pathguard.js');
+const notecrypto = require('./notecrypto.js');
+const { toggleAction, shouldLock } = require('./windowstate.js');
 
 // The renderer is served over app:// rather than file:// so the bundle can be a
 // code-split ES module — file:// origins are opaque and reject module scripts.
@@ -59,6 +61,20 @@ let isQuitting = false;
 // without showing the window. Reset after the first paint.
 let startHidden = false;
 
+// ---- Note encryption + lock state ------------------------------------------
+// AES key for scratch notes and session.json, unwrapped from the Keychain at startup.
+let noteKey = null;
+// False until Touch ID / password succeeds; flips back after 5 min inactive.
+let unlocked = false;
+// When QuickNib last stopped being in front (hidden or lost focus); null while in front.
+let inactiveSince = null;
+let authInFlight = null;
+let lockMessage = null;
+// Session loaded at startup; handed to the renderer only after the first unlock.
+let startupSession = {};
+let sessionDelivered = false;
+let rendererLoaded = false;
+
 // ponytail: 50MB hard cap; large files may open truncated instead of failing.
 const MAX_FILE_BYTES = 50 * 1024 * 1024;
 const TRUNCATE_OPEN_BYTES = 1 * 1024 * 1024; // open first 1MB when over cap
@@ -84,8 +100,114 @@ function writeJson(name, data) {
   }
 }
 
+function sessionFile() {
+  return userDataFile('session.json');
+}
+
 function persistSession(session) {
-  return writeJson('session.json', session || {});
+  // Until the restored session reaches the renderer, its store is empty; saving
+  // it (e.g. quitting while still locked) would wipe every tab.
+  if (!sessionDelivered || !noteKey) return true;
+  try {
+    notecrypto.writeEncryptedFileSync(sessionFile(), JSON.stringify(session || {}), noteKey);
+    return true;
+  } catch (err) {
+    console.error('persistSession failed', err);
+    return false;
+  }
+}
+
+// Reads session.json (encrypted or legacy plaintext). A file that exists but
+// cannot be decrypted is moved aside rather than silently replaced, so a
+// Keychain problem never turns into lost tabs.
+function loadSession() {
+  const file = sessionFile();
+  let buf;
+  try {
+    buf = fsSync.readFileSync(file);
+  } catch {
+    return {};
+  }
+  try {
+    const parsed = JSON.parse(notecrypto.decryptToText(buf, noteKey));
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch (err) {
+    const aside = userDataFile(`session.unreadable-${Date.now()}.json`);
+    try {
+      fsSync.renameSync(file, aside);
+    } catch {
+      /* ignore */
+    }
+    dialog.showErrorBox(
+      'Could not restore your open notes',
+      `The saved session could not be read (${err.message}). It was kept as:\n${aside}`
+    );
+    return {};
+  }
+}
+
+// Loads the Keychain-wrapped key and encrypts any legacy plaintext notes in place.
+// Fails closed: without a key QuickNib quits rather than write notes in the clear.
+function initNoteEncryption() {
+  const { safeStorage } = require('electron');
+  try {
+    noteKey = notecrypto.loadOrCreateKey({
+      keyFile: userDataFile('notes.key'),
+      wrapper: safeStorage,
+      encryptedDataDirs: [scratchDir()],
+      encryptedDataFiles: [sessionFile()],
+    });
+  } catch (err) {
+    dialog.showErrorBox('QuickNib cannot open your notes', err.message);
+    app.quit();
+    return false;
+  }
+
+  const result = notecrypto.migrateDirSync(scratchDir(), noteKey);
+  try {
+    const buf = fsSync.readFileSync(sessionFile());
+    if (!notecrypto.isEncrypted(buf)) {
+      notecrypto.writeEncryptedFileSync(sessionFile(), buf.toString('utf8'), noteKey);
+      result.encrypted++;
+    }
+  } catch (err) {
+    if (err.code !== 'ENOENT') result.failed.push({ file: sessionFile(), error: err.message });
+  }
+  if (result.encrypted) console.log(`Encrypted ${result.encrypted} legacy note file(s).`);
+  if (result.failed.length) {
+    console.error('note encryption failed for', result.failed);
+    dialog.showErrorBox(
+      'Some notes could not be encrypted',
+      result.failed.map((f) => `${f.file}: ${f.error}`).join('\n')
+    );
+  }
+  return true;
+}
+
+// Scratch notes are encrypted on disk; files opened from elsewhere stay plain.
+async function readTextFile(filePath) {
+  if (isScratchPath(filePath)) return notecrypto.readEncryptedFile(filePath, noteKey);
+  return fs.readFile(filePath, 'utf8');
+}
+
+async function writeTextFile(filePath, text) {
+  if (isScratchPath(filePath)) return notecrypto.writeEncryptedFile(filePath, text, noteKey);
+  return fs.writeFile(filePath, text, 'utf8');
+}
+
+// First TRUNCATE_OPEN_BYTES of a file, for the oversized-file path.
+async function readTextPrefix(filePath) {
+  if (isScratchPath(filePath)) {
+    return (await readTextFile(filePath)).slice(0, TRUNCATE_OPEN_BYTES);
+  }
+  const fh = await fs.open(filePath, 'r');
+  try {
+    const buf = Buffer.alloc(TRUNCATE_OPEN_BYTES);
+    const { bytesRead } = await fh.read(buf, 0, TRUNCATE_OPEN_BYTES, 0);
+    return buf.slice(0, bytesRead).toString('utf8');
+  } finally {
+    await fh.close();
+  }
 }
 
 const RECENT_MAX = 10;
@@ -94,6 +216,14 @@ let recentFiles = [];
 function addRecent(filePath) {
   if (!filePath) return;
   recentFiles = [filePath, ...recentFiles.filter((p) => p !== filePath)].slice(0, RECENT_MAX);
+  writeJson('recent-files.json', recentFiles);
+  buildMenu();
+  updateTrayMenu();
+}
+
+function removeRecent(filePath) {
+  if (!recentFiles.includes(filePath)) return;
+  recentFiles = recentFiles.filter((p) => p !== filePath);
   writeJson('recent-files.json', recentFiles);
   buildMenu();
   updateTrayMenu();
@@ -188,7 +318,7 @@ function scratchDir() {
 }
 
 function isScratchPath(filePath) {
-  return filePath && filePath.startsWith(scratchDir() + path.sep);
+  return !!filePath && path.resolve(filePath).startsWith(scratchDir() + path.sep);
 }
 
 function trayIconPath() {
@@ -251,7 +381,12 @@ function showWindow() {
     mainWindow.moveTop();
     mainWindow.focus();
   }
+  // Menu-bar (LSUIElement) apps are not always activated by show()+focus();
+  // without this the window can come up behind the app in front.
+  if (process.platform === 'darwin') app.focus({ steal: true });
   updateTrayMenu();
+  // An explicit show (shortcut, tray, Dock) may prompt for Touch ID.
+  checkLock({ prompt: true });
 }
 
 function hideWindow() {
@@ -268,15 +403,91 @@ function hideWindow() {
 }
 
 function toggleWindow() {
-  if (!mainWindow || mainWindow.isDestroyed()) {
-    showWindow();
-    return;
-  }
-  if (mainWindow.isVisible() && !mainWindow.isMinimized()) {
-    hideWindow();
+  const exists = !!mainWindow && !mainWindow.isDestroyed();
+  const action = toggleAction({
+    exists,
+    visible: exists && mainWindow.isVisible(),
+    minimized: exists && mainWindow.isMinimized(),
+    focused: exists && mainWindow.isFocused(),
+  });
+  if (action === 'hide') hideWindow();
+  else showWindow();
+}
+
+// ---- Lock (Touch ID / Mac password) ----------------------------------------
+
+function authBinaryPath() {
+  const unpacked = app.isPackaged ? path.join(process.resourcesPath, 'app.asar.unpacked') : null;
+  const candidates = [unpacked && path.join(unpacked, 'native', 'auth'), path.join(__dirname, 'native', 'auth')];
+  return candidates.find((c) => c && fsSync.existsSync(c)) || path.join(__dirname, 'native', 'auth');
+}
+
+// Runs the LocalAuthentication helper. Exit 0 = ok, 1 = cancelled/failed, 2 = unavailable.
+function runAuthHelper() {
+  return new Promise((resolve) => {
+    execFile(authBinaryPath(), ['unlock your QuickNib notes'], { timeout: 5 * 60 * 1000 }, (err, _stdout, stderr) => {
+      if (!err) return resolve({ ok: true });
+      const detail = String(stderr || err.message || '').trim();
+      if (err.code === 1) return resolve({ ok: false, error: detail || 'Unlock was cancelled.' });
+      resolve({ ok: false, error: `Unlock is unavailable: ${detail || err.message}` });
+    });
+  });
+}
+
+function sendLockState() {
+  if (!mainWindow || mainWindow.isDestroyed() || !rendererLoaded) return;
+  mainWindow.webContents.send('lock-state', { locked: !unlocked, message: lockMessage });
+}
+
+// Single in-flight prompt: repeated shortcut presses share one dialog.
+function requestUnlock() {
+  if (unlocked) return Promise.resolve(true);
+  if (authInFlight) return authInFlight;
+  authInFlight = (async () => {
+    const res = await runAuthHelper();
+    if (res.ok) {
+      unlocked = true;
+      inactiveSince = null;
+      lockMessage = null;
+    } else {
+      lockMessage = res.error;
+    }
+    sendLockState();
+    if (res.ok) deliverSessionOnce();
+    return res.ok;
+  })().finally(() => {
+    authInFlight = null;
+  });
+  return authInFlight;
+}
+
+// prompt=true only for explicit shows. Focus changes just lock and show the
+// lock screen: prompting on focus would re-open the dialog right after Cancel.
+function checkLock({ prompt }) {
+  if (shouldLock({ unlocked, inactiveSince, now: Date.now() })) {
+    if (unlocked) {
+      unlocked = false;
+      lockMessage = null;
+      sendLockState();
+    }
+    if (prompt) requestUnlock();
   } else {
-    showWindow();
+    inactiveSince = null;
   }
+}
+
+function markInactive() {
+  if (unlocked && inactiveSince == null) inactiveSince = Date.now();
+}
+
+// Restored tabs and queued file opens reach the renderer only once unlocked.
+function deliverSessionOnce() {
+  if (sessionDelivered || !unlocked || !rendererLoaded) return;
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  sessionDelivered = true;
+  mainWindow.webContents.send('restore-session', startupSession);
+  startupSession = {};
+  for (const f of pendingOpenFiles.splice(0)) readAndSend(f);
 }
 
 function quitApp() {
@@ -348,6 +559,17 @@ function createWindow() {
   mainWindow.on('show', updateTrayMenu);
   mainWindow.on('hide', updateTrayMenu);
 
+  // Inactivity clock for the 5-minute relock.
+  mainWindow.on('hide', markInactive);
+  mainWindow.on('blur', markInactive);
+  mainWindow.on('focus', () => checkLock({ prompt: false }));
+
+  mainWindow.webContents.on('did-finish-load', () => {
+    rendererLoaded = true;
+    sendLockState();
+    deliverSessionOnce();
+  });
+
   mainWindow.once('ready-to-show', () => {
     if (mainWindow && !mainWindow.isDestroyed() && !startHidden) mainWindow.show();
     startHidden = false; // only suppress the very first paint (login launch)
@@ -357,6 +579,8 @@ function createWindow() {
 // ---- Menu ----------------------------------------------------------------
 
 function sendMenu(action, payload) {
+  // While locked, menu shortcuts (Print, Quick Open, …) must not reach notes.
+  if (!unlocked) return;
   if (mainWindow) mainWindow.webContents.send('menu', action, payload);
 }
 
@@ -436,6 +660,8 @@ function buildMenu() {
         { label: 'Export to PDF…', click: () => sendMenu('export-pdf') },
         { type: 'separator' },
         { label: 'Close Tab', accelerator: 'CmdOrCtrl+W', click: () => sendMenu('close-tab') },
+        // ⌘⌫ stays "delete to line start" in the editor, so this uses ⇧⌘⌫.
+        { label: 'Delete Note…', accelerator: 'CmdOrCtrl+Shift+Backspace', click: () => sendMenu('delete-note') },
       ],
     },
     {
@@ -566,6 +792,11 @@ async function openFileDialog() {
 }
 
 async function readAndSend(filePath) {
+  if (!unlocked || !sessionDelivered) {
+    // Opened while locked (Finder, Open Recent, tray): hold until unlocked.
+    if (!pendingOpenFiles.includes(filePath)) pendingOpenFiles.push(filePath);
+    return;
+  }
   try {
     const stat = await fs.stat(filePath);
     if (stat.size > MAX_FILE_BYTES) {
@@ -579,25 +810,18 @@ async function readAndSend(filePath) {
         detail: 'Opening the whole file may use a lot of memory. You can open a truncated prefix instead (read-only until you Save As).',
       });
       if (response !== 0) return;
-      const fh = await fs.open(filePath, 'r');
-      try {
-        const buf = Buffer.alloc(TRUNCATE_OPEN_BYTES);
-        const { bytesRead } = await fh.read(buf, 0, TRUNCATE_OPEN_BYTES, 0);
-        const content = buf.slice(0, bytesRead).toString('utf8');
-        if (mainWindow) {
-          mainWindow.webContents.send('file-opened', {
-            path: filePath,
-            content,
-            truncated: true,
-          });
-        }
-        addRecent(filePath);
-      } finally {
-        await fh.close();
+      const content = await readTextPrefix(filePath);
+      if (mainWindow) {
+        mainWindow.webContents.send('file-opened', {
+          path: filePath,
+          content,
+          truncated: true,
+        });
       }
+      addRecent(filePath);
       return;
     }
-    const content = await fs.readFile(filePath, 'utf8');
+    const content = await readTextFile(filePath);
     if (mainWindow) mainWindow.webContents.send('file-opened', { path: filePath, content, truncated: false });
     addRecent(filePath);
   } catch (err) {
@@ -663,7 +887,7 @@ ipcMain.handle('read-file', async (_evt, filePath) => {
         size: stat.size,
       };
     }
-    const content = await fs.readFile(filePath, 'utf8');
+    const content = await readTextFile(filePath);
     return { content, truncated: false };
   } catch (err) {
     return { error: err.message };
@@ -672,14 +896,7 @@ ipcMain.handle('read-file', async (_evt, filePath) => {
 
 ipcMain.handle('read-file-truncated', async (_evt, filePath) => {
   try {
-    const fh = await fs.open(filePath, 'r');
-    try {
-      const buf = Buffer.alloc(TRUNCATE_OPEN_BYTES);
-      const { bytesRead } = await fh.read(buf, 0, TRUNCATE_OPEN_BYTES, 0);
-      return { content: buf.slice(0, bytesRead).toString('utf8'), truncated: true };
-    } finally {
-      await fh.close();
-    }
+    return { content: await readTextPrefix(filePath), truncated: true };
   } catch (err) {
     return { error: err.message };
   }
@@ -730,7 +947,7 @@ ipcMain.handle('save-file', async (_evt, { path: filePath, content }) => {
       target = chosen;
     }
     pendingWrites.add(target);
-    await fs.writeFile(target, content, 'utf8');
+    await writeTextFile(target, content);
     addRecent(target);
     return { path: target, canceled: false };
   } catch (err) {
@@ -751,7 +968,7 @@ ipcMain.handle('save-file-as', async (_evt, { content, defaultPath }) => {
     if (canceled || !picked) return { path: null, canceled: true };
     chosen = picked;
     pendingWrites.add(chosen);
-    await fs.writeFile(chosen, content, 'utf8');
+    await writeTextFile(chosen, content);
     addRecent(chosen);
     return { path: chosen, canceled: false };
   } catch (err) {
@@ -786,7 +1003,7 @@ ipcMain.handle('autosave', async (_evt, { path: filePath, content, eol, trim }) 
     }
     pendingWrites.add(target);
     const disk = contentForDisk(content || '', { eol: eol || 'LF', trim: !!trim });
-    await fs.writeFile(target, disk, 'utf8');
+    await writeTextFile(target, disk);
     if (!filePath) addRecent(target);
     return { path: target, ok: true };
   } catch (err) {
@@ -885,13 +1102,50 @@ async function ensureScratchFiles(session) {
       await fs.access(tab.path);
     } catch {
       try {
-        await fs.writeFile(tab.path, tab.content || '', 'utf8');
+        await writeTextFile(tab.path, tab.content || '');
       } catch (err) {
         console.error('failed to recreate scratch file', tab.path, err);
       }
     }
   }
 }
+
+// ---- Delete note + unlock -------------------------------------------------
+
+// Only QuickNib's own scratch notes can be deleted; for any other file the
+// renderer just closes the tab. Deleted notes go to the Trash (still encrypted).
+ipcMain.handle('delete-note', async (_evt, { path: filePath, name } = {}) => {
+  if (!unlocked) return { action: 'cancel' };
+  if (filePath && !isScratchPath(filePath)) return { action: 'close' };
+  const { response } = await dialog.showMessageBox(mainWindow, {
+    type: 'warning',
+    buttons: ['Move to Trash', 'Cancel'],
+    defaultId: 0,
+    cancelId: 1,
+    message: `Delete "${name || 'Untitled'}"?`,
+    detail: filePath
+      ? 'The note is moved to the Trash. It stays encrypted there.'
+      : 'This note was never saved. It will be discarded.',
+  });
+  if (response !== 0) return { action: 'cancel' };
+  if (!filePath) return { action: 'deleted' };
+  pendingWrites.add(filePath); // the watcher must not report our own delete as a change
+  try {
+    await shell.trashItem(filePath);
+  } catch (err) {
+    // Already gone counts as deleted; anything else keeps the tab open.
+    if (fsSync.existsSync(filePath)) {
+      dialog.showErrorBox('Could not delete note', err.message);
+      return { action: 'error', error: err.message };
+    }
+  } finally {
+    setTimeout(() => pendingWrites.delete(filePath), 300);
+  }
+  removeRecent(filePath);
+  return { action: 'deleted' };
+});
+
+ipcMain.handle('request-unlock', () => requestUnlock());
 
 // ---- Misc IPC ------------------------------------------------------------
 
@@ -968,7 +1222,9 @@ app.on('open-file', (event, filePath) => {
 
 app.whenReady().then(async () => {
   recentFiles = readJson('recent-files.json', []);
-  const session = readJson('session.json', {});
+  if (!initNoteEncryption()) return;
+  const session = loadSession();
+  startupSession = session;
 
   await ensureScratchFiles(session);
 
@@ -1029,11 +1285,6 @@ app.whenReady().then(async () => {
     // Fall back to the default if the saved shortcut is unavailable.
     registerGlobalShortcut(DEFAULT_SHORTCUT);
   }
-
-  mainWindow.webContents.once('did-finish-load', () => {
-    mainWindow.webContents.send('restore-session', session && typeof session === 'object' ? session : {});
-    for (const f of pendingOpenFiles.splice(0)) readAndSend(f);
-  });
 
   // System theme changes — notify renderer so "System" mode can follow.
   nativeTheme.on('updated', () => {
