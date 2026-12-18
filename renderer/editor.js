@@ -3,15 +3,15 @@
 // CodeMirror 6 editor wrapper. One EditorView, reconfigured per active tab via
 // compartments (language, theme, font size). Keeps all CM wiring in one place.
 
-const {
+import {
   EditorState,
   Compartment,
   StateField,
   StateEffect,
   RangeSet,
-} = require('@codemirror/state');
+} from '@codemirror/state';
 const { pickImageItem } = require('./clipboard.js');
-const {
+import {
   EditorView,
   keymap,
   lineNumbers,
@@ -22,8 +22,8 @@ const {
   crosshairCursor,
   gutter,
   GutterMarker,
-} = require('@codemirror/view');
-const {
+} from '@codemirror/view';
+import {
   defaultKeymap,
   history,
   historyKeymap,
@@ -33,8 +33,8 @@ const {
   copyLineUp,
   moveLineDown,
   moveLineUp,
-} = require('@codemirror/commands');
-const {
+} from '@codemirror/commands';
+import {
   syntaxHighlighting,
   defaultHighlightStyle,
   indentOnInput,
@@ -43,8 +43,8 @@ const {
   foldKeymap,
   indentUnit,
   StreamLanguage,
-} = require('@codemirror/language');
-const {
+} from '@codemirror/language';
+import {
   searchKeymap,
   highlightSelectionMatches,
   openSearchPanel,
@@ -52,9 +52,9 @@ const {
   gotoLine,
   findNext,
   findPrevious,
-} = require('@codemirror/search');
-const { closeBrackets, closeBracketsKeymap } = require('@codemirror/autocomplete');
-const { oneDark } = require('@codemirror/theme-one-dark');
+} from '@codemirror/search';
+import { closeBrackets, closeBracketsKeymap } from '@codemirror/autocomplete';
+import { oneDark } from '@codemirror/theme-one-dark';
 const {
   toggleWrap,
   toggleListPrefix,
@@ -600,4 +600,4 @@ class Editor {
   }
 }
 
-module.exports = { Editor, languageExtension };
+export { Editor, languageExtension };
