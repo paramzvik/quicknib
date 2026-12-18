@@ -697,3 +697,34 @@ body {
   font-size: 12px;
   color: var(--fg-dim);
 }
+
+/* Tab rename (double-click the tab name). */
+#tab-bar.auto-hide.renaming {
+  transform: translateY(0); /* keep the bar out while typing */
+}
+.tab-rename {
+  flex: 1;
+  min-width: 80px;
+  font: inherit;
+  color: var(--fg);
+  background: var(--bg);
+  border: 1px solid var(--accent);
+  border-radius: 4px;
+  padding: 1px 4px;
+  outline: none;
+  -webkit-app-region: no-drag;
+}
+.tab-rename.error {
+  border-color: #ff453a;
+}
+#tab-rename-error {
+  position: fixed;
+  z-index: 2000;
+  max-width: 280px;
+  padding: 4px 8px;
+  border-radius: 6px;
+  background: #ff453a;
+  color: #fff;
+  font-size: 12px;
+  pointer-events: none;
+}

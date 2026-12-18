@@ -13,6 +13,7 @@ contextBridge.exposeInMainWorld('api', {
   onLockState: (cb) => ipcRenderer.on('lock-state', (_e, state) => cb(state)),
   requestUnlock: () => ipcRenderer.invoke('request-unlock'),
   deleteNote: (payload) => ipcRenderer.invoke('delete-note', payload),
+  renameFile: (payload) => ipcRenderer.invoke('rename-file', payload),
 
   saveFile: (payload) => ipcRenderer.invoke('save-file', payload),
   saveFileAs: (payload) => ipcRenderer.invoke('save-file-as', payload),

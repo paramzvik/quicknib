@@ -64,3 +64,49 @@ test('discarded note is not in the serialized session', () => {
   s.discard(s.tabs[0].id);
   assert.deepEqual(s.serialize().tabs.map((t) => t.path), ['/scratch/b.txt']);
 });
+
+// ---- renamePath ----
+
+test('renamePath updates path, name and language, keeps content and dirty', () => {
+  const s = storeWith('/scratch/Untitled 19.txt');
+  const t = s.active;
+  s.updateContent(t.id, 'changed');
+  s.renamePath(t.id, '/scratch/notes.md');
+  assert.equal(t.path, '/scratch/notes.md');
+  assert.equal(t.name, 'notes.md');
+  assert.equal(t.language, 'markdown');
+  assert.equal(t.content, 'changed');
+  assert.equal(t.dirty, true);
+});
+
+test('renamePath keeps a manual language override', () => {
+  const s = storeWith('/scratch/a.txt');
+  const t = s.active;
+  t.langOverride = true;
+  t.language = 'python';
+  s.renamePath(t.id, '/scratch/b.md');
+  assert.equal(t.language, 'python');
+});
+
+test('renamePath moves closed copies of the old path to the new one', () => {
+  const s = storeWith('/scratch/a.txt', '/scratch/b.txt');
+  s.close(s.tabs.find((t) => t.path === '/scratch/a.txt').id); // closed copy of a
+  s.close(s.tabs.find((t) => t.path === '/scratch/b.txt').id);
+  s.openFile('/scratch/a.txt', 'a again'); // a open again, old copy still in closedStack
+  s.renamePath(s.active.id, '/scratch/ACH Details.txt');
+  assert.deepEqual(s.closedStack.map((c) => c.path), ['/scratch/ACH Details.txt', '/scratch/b.txt']);
+  assert.equal(s.closedStack[0].name, 'ACH Details.txt');
+});
+
+test('renamePath on an unsaved tab sets its first path', () => {
+  const s = new TabStore(() => {});
+  s.newTab('draft');
+  s.renamePath(s.active.id, '/scratch/todo.txt');
+  assert.equal(s.active.name, 'todo.txt');
+});
+
+test('renamePath of unknown id is a no-op', () => {
+  const s = storeWith('/scratch/a.txt');
+  s.renamePath(999, '/scratch/z.txt');
+  assert.equal(s.active.path, '/scratch/a.txt');
+});

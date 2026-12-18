@@ -3,6 +3,7 @@
 const { Editor } = require('./editor.js');
 const { TabStore } = require('./tabs.js');
 const { isDeleteNoteShortcut } = require('./keys.js');
+const { editableBase, resolveRename } = require('./filename.js');
 const { displayName, LANGUAGES } = require('./languages.js');
 const {
   convertLineEndings,
@@ -204,13 +205,175 @@ function ensureSplitEditor() {
 // ---- tab store + rendering ----
 const store = new TabStore(renderTabs);
 
+// ---- tab rename (double-click the tab name) ----
+// { id, value, error, busy, selStart, selEnd, justStarted } while editing.
+let renaming = null;
+let rerenderingTabs = false;
+
+function startRename(id) {
+  const tab = store.tabs.find((t) => t.id === id);
+  if (!tab) return;
+  const base = editableBase(tab.name);
+  renaming = { id, value: base, error: null, busy: false, selStart: 0, selEnd: base.length, justStarted: true };
+  renderTabs(store.tabs, store.activeId);
+}
+
+function cancelRename() {
+  if (!renaming) return;
+  renaming = null;
+  renderTabs(store.tabs, store.activeId);
+  editor.focus();
+}
+
+function buildRenameBox(el) {
+  el.draggable = false;
+  el.classList.add('renaming');
+  const input = document.createElement('input');
+  input.className = 'tab-rename';
+  input.type = 'text';
+  input.spellcheck = false;
+  input.value = renaming.value;
+  input.setAttribute('aria-label', 'Rename file');
+  if (renaming.error) {
+    input.classList.add('error');
+    input.setAttribute('aria-invalid', 'true');
+  }
+  input.addEventListener('input', () => {
+    renaming.value = input.value;
+    if (renaming.error) {
+      renaming.error = null;
+      input.classList.remove('error');
+      removeRenameError();
+    }
+  });
+  input.addEventListener('keydown', (e) => {
+    e.stopPropagation(); // keep Escape/Enter away from other handlers
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      commitRename();
+    } else if (e.key === 'Escape') {
+      e.preventDefault();
+      cancelRename();
+    }
+  });
+  // Finder-style: clicking away commits. Ignore the blur caused by re-rendering.
+  input.addEventListener('blur', () => {
+    if (!rerenderingTabs && renaming && !renaming.busy) commitRename();
+  });
+  for (const type of ['click', 'mousedown', 'dblclick', 'auxclick']) {
+    input.addEventListener(type, (e) => e.stopPropagation());
+  }
+  el.appendChild(input);
+  if (renaming.error) {
+    // On <body>, positioned under the tab: the tab bar scrolls and would clip it.
+    const err = document.createElement('div');
+    err.id = 'tab-rename-error';
+    err.setAttribute('role', 'alert');
+    err.textContent = renaming.error;
+    document.body.appendChild(err);
+    requestAnimationFrame(() => {
+      if (!el.isConnected || !err.isConnected) return;
+      const r = el.getBoundingClientRect();
+      err.style.left = `${Math.max(4, r.left)}px`;
+      err.style.top = `${r.bottom + 4}px`;
+    });
+  }
+  return input;
+}
+
+function removeRenameError() {
+  document.getElementById('tab-rename-error')?.remove();
+}
+
+function showRenameError(st, message) {
+  if (renaming !== st) return;
+  st.error = message;
+  st.selStart = 0;
+  st.selEnd = st.value.length;
+  st.justStarted = true; // refocus so the user can fix it
+  renderTabs(store.tabs, store.activeId);
+}
+
+async function commitRename() {
+  const st = renaming;
+  if (!st || st.busy) return;
+  const tab = store.tabs.find((t) => t.id === st.id);
+  if (!tab) {
+    cancelRename();
+    return;
+  }
+  const local = resolveRename(tab.path ? tab.name : null, st.value);
+  if (!local.ok) {
+    showRenameError(st, local.error);
+    return;
+  }
+  if (tab.path && local.name === tab.name) {
+    cancelRename();
+    return;
+  }
+  st.busy = true;
+  try {
+    // Write pending edits under the old name first, so nothing is lost or
+    // left behind in the old file.
+    clearTimeout(autosaveTimers.get(tab.id));
+    autosaveTimers.delete(tab.id);
+    await autosaveInFlight.get(tab.id);
+    if (tab.dirty) await autosaveTab(tab.id);
+    const current = store.tabs.find((t) => t.id === st.id);
+    if (!current) {
+      renaming = null;
+      return;
+    }
+    const res = await window.api.renameFile({
+      path: current.path,
+      newName: st.value,
+      content: current.path ? undefined : diskContentForTab(current),
+    });
+    if (renaming !== st) return; // cancelled meanwhile
+    if (!res || !res.ok) {
+      showRenameError(st, (res && res.error) || 'Rename failed.');
+      return;
+    }
+    renaming = null;
+    changedOnDisk.delete(current.path);
+    if (res.created) store.markSaved(current.id, res.path);
+    else store.renamePath(current.id, res.path);
+    editor.focus();
+  } finally {
+    st.busy = false;
+  }
+}
+
 function renderTabs(tabs, activeId) {
+  const prevInput = tabBar.querySelector('input.tab-rename');
+  const hadRenameFocus = !!prevInput && document.activeElement === prevInput;
+  if (prevInput && renaming) {
+    renaming.selStart = prevInput.selectionStart;
+    renaming.selEnd = prevInput.selectionEnd;
+  }
+  if (renaming && !tabs.some((t) => t.id === renaming.id)) renaming = null;
+  removeRenameError();
+  rerenderingTabs = true;
   tabBar.innerHTML = '';
+  rerenderingTabs = false;
+  tabBar.classList.toggle('renaming', !!renaming);
   for (const tab of tabs) {
     const el = document.createElement('div');
     el.className = 'tab' + (tab.id === activeId ? ' active' : '');
     el.dataset.id = tab.id;
     el.draggable = true;
+
+    if (renaming && renaming.id === tab.id) {
+      const input = buildRenameBox(el);
+      tabBar.appendChild(el);
+      if (hadRenameFocus || renaming.justStarted) {
+        // Synchronously, now that it is in the page: no frame where typing is lost.
+        input.focus();
+        input.setSelectionRange(renaming.selStart, renaming.selEnd);
+      }
+      renaming.justStarted = false;
+      continue;
+    }
 
     const label = document.createElement('span');
     label.className = 'tab-label';
@@ -225,6 +388,10 @@ function renderTabs(tabs, activeId) {
       (tab.truncated ? ' (truncated open)' : '') +
       (diskChanged ? ' (changed on disk)' : '');
     el.appendChild(label);
+    label.addEventListener('dblclick', (e) => {
+      e.stopPropagation();
+      startRename(tab.id);
+    });
 
     const close = document.createElement('span');
     close.className = 'tab-close';
@@ -1345,6 +1512,8 @@ document.addEventListener(
   'keydown',
   (e) => {
     if (!isDeleteNoteShortcut(e)) return;
+    const t = e.target;
+    if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA')) return; // plain text field
     e.preventDefault();
     e.stopPropagation();
     if (!lockScreen.classList.contains('hidden')) return;

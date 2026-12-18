@@ -11,6 +11,7 @@ const { contentForDisk } = require('./renderer/textops.js');
 const { resolveUnderRoot } = require('./pathguard.js');
 const notecrypto = require('./notecrypto.js');
 const { toggleAction, shouldLock } = require('./windowstate.js');
+const { renameInPlace, planNewFile } = require('./renameops.js');
 
 // The renderer is served over app:// rather than file:// so the bundle can be a
 // code-split ES module — file:// origins are opaque and reject module scripts.
@@ -224,6 +225,14 @@ function addRecent(filePath) {
 function removeRecent(filePath) {
   if (!recentFiles.includes(filePath)) return;
   recentFiles = recentFiles.filter((p) => p !== filePath);
+  writeJson('recent-files.json', recentFiles);
+  buildMenu();
+  updateTrayMenu();
+}
+
+function renameRecent(oldPath, newPath) {
+  if (!recentFiles.includes(oldPath)) return;
+  recentFiles = recentFiles.map((p) => (p === oldPath ? newPath : p));
   writeJson('recent-files.json', recentFiles);
   buildMenu();
   updateTrayMenu();
@@ -1146,6 +1155,37 @@ ipcMain.handle('delete-note', async (_evt, { path: filePath, name } = {}) => {
 });
 
 ipcMain.handle('request-unlock', () => requestUnlock());
+
+// Tab double-click rename. Existing files are renamed in their own folder;
+// a never-saved tab is created in the scratch folder under the new name.
+// Refuses (never overwrites) when the name is taken.
+ipcMain.handle('rename-file', async (_evt, { path: filePath, newName, content } = {}) => {
+  if (!unlocked) return { ok: false, error: 'QuickNib is locked.' };
+  if (!filePath) {
+    const plan = await planNewFile(scratchDir(), newName);
+    if (!plan.ok) return plan;
+    pendingWrites.add(plan.path);
+    try {
+      await writeTextFile(plan.path, content || '');
+    } catch (err) {
+      return { ok: false, error: err.message };
+    } finally {
+      setTimeout(() => pendingWrites.delete(plan.path), 300);
+    }
+    addRecent(plan.path);
+    return { ok: true, path: plan.path, created: true };
+  }
+  // The watcher must not report our own rename as an outside change.
+  pendingWrites.add(filePath);
+  let result;
+  try {
+    result = await renameInPlace(filePath, newName);
+  } finally {
+    setTimeout(() => pendingWrites.delete(filePath), 300);
+  }
+  if (result.ok && !result.unchanged) renameRecent(filePath, result.path);
+  return result;
+});
 
 // ---- Misc IPC ------------------------------------------------------------
 

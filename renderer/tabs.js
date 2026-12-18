@@ -212,12 +212,33 @@ class TabStore {
   }
 
   assignScratchPath(id, scratchPath) {
+    this._setPath(id, scratchPath);
+  }
+
+  // Tab rename: the file moved on disk. Closed copies of the old path follow
+  // it, so Reopen Closed Tab opens the renamed file instead of a missing one.
+  renamePath(id, newPath) {
     const tab = this.tabs.find((t) => t.id === id);
     if (!tab) return;
-    tab.path = scratchPath;
-    tab.name = basename(scratchPath);
+    const oldPath = tab.path;
+    if (oldPath) {
+      for (const c of this.closedStack) {
+        if (c.path === oldPath) {
+          c.path = newPath;
+          c.name = basename(newPath);
+        }
+      }
+    }
+    this._setPath(id, newPath);
+  }
+
+  _setPath(id, filePath) {
+    const tab = this.tabs.find((t) => t.id === id);
+    if (!tab) return;
+    tab.path = filePath;
+    tab.name = basename(filePath);
     if (!tab.langOverride) {
-      tab.language = languageForPath(scratchPath);
+      tab.language = languageForPath(filePath);
     }
     this._render();
   }
