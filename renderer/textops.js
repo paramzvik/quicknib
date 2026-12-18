@@ -207,6 +207,12 @@ function contentForDisk(content, { eol = 'LF', trim = false } = {}) {
   return out;
 }
 
+// HTML entity escape. Shared so Quick Open does not pull in the markdown chunk.
+const HTML_ESCAPES = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' };
+function escapeHtml(s) {
+  return String(s == null ? '' : s).replace(/[&<>"]/g, (c) => HTML_ESCAPES[c]);
+}
+
 if (typeof module !== 'undefined' && module.exports) {
   module.exports = {
     convertLineEndings,
@@ -223,5 +229,6 @@ if (typeof module !== 'undefined' && module.exports) {
     listContinuation,
     toggleCheckbox,
     toggleNthCheckbox,
+    escapeHtml,
   };
 }

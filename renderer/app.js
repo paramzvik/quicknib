@@ -3,7 +3,6 @@
 const { Editor } = require('./editor.js');
 const { TabStore } = require('./tabs.js');
 const { displayName, LANGUAGES } = require('./languages.js');
-const { renderMarkdown, escapeHtml } = require('./markdown.js');
 const {
   convertLineEndings,
   trimTrailingWhitespace,
@@ -14,6 +13,7 @@ const {
   invertCase,
   formatJson,
   contentForDisk,
+  escapeHtml,
 } = require('./textops.js');
 
 // ---- persisted view prefs ----
@@ -465,10 +465,22 @@ function switchTo(id) {
 }
 
 // ---- markdown preview ----
-function renderPreview() {
+// markdown-it + highlight.js live in their own chunk, loaded the first time the
+// preview is opened. Never opening it means they are never parsed or resident.
+let markdownModule = null;
+function loadMarkdown() {
+  if (!markdownModule) markdownModule = import('./markdown.js');
+  return markdownModule;
+}
+
+async function renderPreview() {
   const tab = store.active;
   if (!tab) return;
-  previewEl.innerHTML = renderMarkdown(editor.getContent(), { filePath: tab.path });
+  const { renderMarkdown } = await loadMarkdown();
+  // The active tab can change while the chunk loads.
+  const current = store.active;
+  if (!current || current.id !== tab.id) return;
+  previewEl.innerHTML = renderMarkdown(editor.getContent(), { filePath: current.path });
 }
 
 function scheduleRenderPreview() {

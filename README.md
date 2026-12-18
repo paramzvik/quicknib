@@ -117,7 +117,8 @@ renderer/
   editor.js          CodeMirror 6 (highlight, theme, find, bookmarks)
   markdown.js        Markdown preview + safe local-image paths
   textops.js         EOL, trim, stats, case, JSON format, disk prepare
-  app.js             Glue → bundled by esbuild to bundle.js
+  app.js             Glue → code-split by esbuild into renderer/build/
+  build/             Build output: entry chunk + on-demand language/markdown chunks
 test/                Unit tests for pure logic
 ```
 

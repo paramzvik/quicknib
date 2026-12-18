@@ -11,7 +11,40 @@
 
 const MarkdownIt = require('markdown-it');
 const taskLists = require('markdown-it-task-lists');
-const hljs = require('highlight.js');
+const { escapeHtml } = require('./textops.js');
+
+// highlight.js core + only the languages QuickNib supports, instead of the full
+// build (~190 grammars). Keys mirror languages.js.
+const hljs = require('highlight.js/lib/core');
+for (const [name, mod] of Object.entries({
+  javascript: require('highlight.js/lib/languages/javascript'),
+  typescript: require('highlight.js/lib/languages/typescript'),
+  python: require('highlight.js/lib/languages/python'),
+  json: require('highlight.js/lib/languages/json'),
+  xml: require('highlight.js/lib/languages/xml'),
+  css: require('highlight.js/lib/languages/css'),
+  markdown: require('highlight.js/lib/languages/markdown'),
+  yaml: require('highlight.js/lib/languages/yaml'),
+  sql: require('highlight.js/lib/languages/sql'),
+  java: require('highlight.js/lib/languages/java'),
+  cpp: require('highlight.js/lib/languages/cpp'),
+  rust: require('highlight.js/lib/languages/rust'),
+  go: require('highlight.js/lib/languages/go'),
+  php: require('highlight.js/lib/languages/php'),
+  bash: require('highlight.js/lib/languages/bash'),
+  plaintext: require('highlight.js/lib/languages/plaintext'),
+})) {
+  hljs.registerLanguage(name, mod.default || mod);
+}
+hljs.registerAliases(['html', 'htm', 'svg'], { languageName: 'xml' });
+hljs.registerAliases(['js', 'jsx'], { languageName: 'javascript' });
+hljs.registerAliases(['ts', 'tsx'], { languageName: 'typescript' });
+hljs.registerAliases(['sh', 'shell', 'zsh'], { languageName: 'bash' });
+hljs.registerAliases(['py'], { languageName: 'python' });
+hljs.registerAliases(['md'], { languageName: 'markdown' });
+hljs.registerAliases(['c', 'h', 'hpp'], { languageName: 'cpp' });
+hljs.registerAliases(['yml'], { languageName: 'yaml' });
+hljs.registerAliases(['text', 'txt'], { languageName: 'plaintext' });
 
 // Minimal path helpers so this module stays bundlable for the browser renderer.
 function dirname(p) {
@@ -80,7 +113,7 @@ function highlight(code, lang) {
   try {
     return hljs.highlightAuto(code).value;
   } catch {
-    return md.utils.escapeHtml(code);
+    return escapeHtml(code);
   }
 }
 
@@ -142,10 +175,6 @@ md.renderer.rules.image = function (tokens, idx, options, env, self) {
 
 function renderMarkdown(src, env) {
   return md.render(src || '', env || {});
-}
-
-function escapeHtml(s) {
-  return md.utils.escapeHtml(s == null ? '' : String(s));
 }
 
 if (typeof module !== 'undefined' && module.exports) {

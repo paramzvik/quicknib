@@ -42,6 +42,7 @@ const {
   foldGutter,
   foldKeymap,
   indentUnit,
+  StreamLanguage,
 } = require('@codemirror/language');
 const {
   searchKeymap,
@@ -91,56 +92,47 @@ function continueListOnEnter(view) {
 }
 
 // Language package loaders, keyed to match languages.js keys.
+// Dynamic import() puts each grammar in its own chunk, so only the languages you
+// actually open are ever fetched, parsed, or held in memory.
 const langLoaders = {
-  javascript: () => require('@codemirror/lang-javascript').javascript(),
-  typescript: () => require('@codemirror/lang-javascript').javascript({ typescript: true }),
-  jsx: () => require('@codemirror/lang-javascript').javascript({ jsx: true }),
-  tsx: () => require('@codemirror/lang-javascript').javascript({ jsx: true, typescript: true }),
-  python: () => require('@codemirror/lang-python').python(),
-  json: () => require('@codemirror/lang-json').json(),
-  html: () => require('@codemirror/lang-html').html(),
-  css: () => require('@codemirror/lang-css').css(),
-  markdown: () => require('@codemirror/lang-markdown').markdown(),
-  xml: () => require('@codemirror/lang-xml').xml(),
-  yaml: () => require('@codemirror/lang-yaml').yaml(),
-  sql: () => require('@codemirror/lang-sql').sql(),
-  java: () => require('@codemirror/lang-java').java(),
-  cpp: () => require('@codemirror/lang-cpp').cpp(),
-  rust: () => require('@codemirror/lang-rust').rust(),
-  php: () => require('@codemirror/lang-php').php(),
+  javascript: () => import('@codemirror/lang-javascript').then((m) => m.javascript()),
+  typescript: () =>
+    import('@codemirror/lang-javascript').then((m) => m.javascript({ typescript: true })),
+  jsx: () => import('@codemirror/lang-javascript').then((m) => m.javascript({ jsx: true })),
+  tsx: () =>
+    import('@codemirror/lang-javascript').then((m) => m.javascript({ jsx: true, typescript: true })),
+  python: () => import('@codemirror/lang-python').then((m) => m.python()),
+  json: () => import('@codemirror/lang-json').then((m) => m.json()),
+  html: () => import('@codemirror/lang-html').then((m) => m.html()),
+  css: () => import('@codemirror/lang-css').then((m) => m.css()),
+  markdown: () => import('@codemirror/lang-markdown').then((m) => m.markdown()),
+  xml: () => import('@codemirror/lang-xml').then((m) => m.xml()),
+  yaml: () => import('@codemirror/lang-yaml').then((m) => m.yaml()),
+  sql: () => import('@codemirror/lang-sql').then((m) => m.sql()),
+  java: () => import('@codemirror/lang-java').then((m) => m.java()),
+  cpp: () => import('@codemirror/lang-cpp').then((m) => m.cpp()),
+  rust: () => import('@codemirror/lang-rust').then((m) => m.rust()),
+  php: () => import('@codemirror/lang-php').then((m) => m.php()),
+  go: () => import('@codemirror/legacy-modes/mode/go').then((m) => StreamLanguage.define(m.go)),
+  shell: () =>
+    import('@codemirror/legacy-modes/mode/shell').then((m) => StreamLanguage.define(m.shell)),
 };
 
-function legacyMode(name) {
-  const { StreamLanguage } = require('@codemirror/language');
-  if (name === 'go') {
-    const { go } = require('@codemirror/legacy-modes/mode/go');
-    return StreamLanguage.define(go);
-  }
-  if (name === 'shell') {
-    const { shell } = require('@codemirror/legacy-modes/mode/shell');
-    return StreamLanguage.define(shell);
-  }
-  return null;
-}
+// Resolved grammars, so reopening a language costs nothing after the first load.
+const langCache = new Map();
 
-function languageExtension(langKey) {
-  if (langLoaders[langKey]) {
-    try {
-      return langLoaders[langKey]();
-    } catch (e) {
-      console.error('language load failed:', langKey, e);
-      return null;
-    }
+// Resolves to a CodeMirror extension, or null for plaintext/unknown keys.
+async function languageExtension(langKey) {
+  if (!langLoaders[langKey]) return null;
+  if (langCache.has(langKey)) return langCache.get(langKey);
+  try {
+    const ext = await langLoaders[langKey]();
+    langCache.set(langKey, ext);
+    return ext;
+  } catch (e) {
+    console.error('language load failed:', langKey, e);
+    return null;
   }
-  if (langKey === 'go' || langKey === 'shell') {
-    try {
-      return legacyMode(langKey);
-    } catch (e) {
-      console.error('legacy mode load failed:', langKey, e);
-      return null;
-    }
-  }
-  return null;
 }
 
 const languageConf = new Compartment();
@@ -337,6 +329,8 @@ class Editor {
     this.fontSize = fontSize;
     this.wordWrap = !!wordWrap;
     this.indent = indent || { type: 'spaces', width: 2 };
+    this.langToken = 0;
+    this.destroyed = false;
 
     const state = EditorState.create({
       doc: '',
@@ -352,19 +346,35 @@ class Editor {
     this.view = new EditorView({ state, parent });
   }
 
-  setDocument(content, langKey, bookmarks = []) {
-    const langExt = languageExtension(langKey) || [];
-    this.view.dispatch({
-      changes: { from: 0, to: this.view.state.doc.length, insert: content },
-      effects: [languageConf.reconfigure(langExt), setBookmarksEffect.of(bookmarks || [])],
-      selection: { anchor: 0 },
-      scrollIntoView: true,
+  // Swap the grammar in the languageConf compartment. Grammars load on demand, so
+  // an uncached one clears highlighting first and applies when its chunk arrives.
+  // langToken discards a resolve that a newer switch has already superseded.
+  applyLanguage(langKey) {
+    const token = ++this.langToken;
+    if (!langLoaders[langKey] || langCache.has(langKey)) {
+      const ext = langCache.get(langKey) || [];
+      this.view.dispatch({ effects: languageConf.reconfigure(ext) });
+      return;
+    }
+    this.view.dispatch({ effects: languageConf.reconfigure([]) });
+    languageExtension(langKey).then((ext) => {
+      if (this.destroyed || token !== this.langToken) return;
+      this.view.dispatch({ effects: languageConf.reconfigure(ext || []) });
     });
   }
 
+  setDocument(content, langKey, bookmarks = []) {
+    this.view.dispatch({
+      changes: { from: 0, to: this.view.state.doc.length, insert: content },
+      effects: [setBookmarksEffect.of(bookmarks || [])],
+      selection: { anchor: 0 },
+      scrollIntoView: true,
+    });
+    this.applyLanguage(langKey);
+  }
+
   setLanguage(langKey) {
-    const langExt = languageExtension(langKey) || [];
-    this.view.dispatch({ effects: languageConf.reconfigure(langExt) });
+    this.applyLanguage(langKey);
   }
 
   getContent() {
@@ -585,6 +595,7 @@ class Editor {
   }
 
   destroy() {
+    this.destroyed = true;
     this.view.destroy();
   }
 }

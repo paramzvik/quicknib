@@ -7,7 +7,7 @@
   "main": "main.js",
   "scripts": {
     "start": "npm run build:renderer && npm run build:ocr && electron .",
-    "build:renderer": "esbuild renderer/app.js --bundle --outfile=renderer/bundle.js --format=iife --loader:.js=jsx",
+    "build:renderer": "esbuild renderer/app.js --bundle --outdir=renderer/build --format=esm --splitting --minify --target=safari17 --loader:.js=jsx",
     "build:ocr": "swiftc -O native/ocr.swift -o native/ocr",
     "test": "node --test \"test/**/*.test.js\"",
     "dist": "npm run build:renderer && npm run build:ocr && electron-builder --mac --arm64"
@@ -18,9 +18,10 @@
     "files": [
       "main.js",
       "preload.js",
+      "pathguard.js",
       "renderer/index.html",
       "renderer/styles.css",
-      "renderer/bundle.js",
+      "renderer/build/**/*",
       "renderer/textops.js",
       "assets/icon.icns",
       "assets/icon.png",
@@ -93,7 +94,6 @@
     "@codemirror/state": "^6.5.0",
     "@codemirror/theme-one-dark": "^6.1.2",
     "@codemirror/view": "^6.36.1",
-    "electron-updater": "^6.8.9",
     "highlight.js": "^11.11.1",
     "markdown-it": "^14.3.0",
     "markdown-it-task-lists": "^2.1.1"

@@ -1,6 +1,7 @@
 node_modules/
 dist/
 renderer/bundle.js
+renderer/build/
 native/ocr
 *.dmg
 .DS_Store

@@ -7,8 +7,31 @@ const path = require('path');
 const os = require('os');
 const crypto = require('crypto');
 const { execFile } = require('child_process');
-const { autoUpdater } = require('electron-updater');
 const { contentForDisk } = require('./renderer/textops.js');
+const { resolveUnderRoot } = require('./pathguard.js');
+
+// The renderer is served over app:// rather than file:// so the bundle can be a
+// code-split ES module — file:// origins are opaque and reject module scripts.
+const RENDERER_ROOT = path.join(__dirname, 'renderer');
+const RENDERER_URL = 'app://quicknib/index.html';
+
+protocol.registerSchemesAsPrivileged([
+  { scheme: 'app', privileges: { standard: true, secure: true, supportFetchAPI: true } },
+]);
+
+const MIME_TYPES = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.map': 'application/json; charset=utf-8',
+  '.png': 'image/png',
+  '.svg': 'image/svg+xml',
+  '.woff2': 'font/woff2',
+};
+function mimeFor(filePath) {
+  return MIME_TYPES[path.extname(filePath).toLowerCase()] || 'application/octet-stream';
+}
 
 let mainWindow = null;
 let tray = null;
@@ -209,7 +232,7 @@ function updateTrayMenu() {
     { label: 'New Tab', click: () => sendMenu('new') },
     { label: 'Open File…', click: () => openFileDialog() },
     { label: 'Preferences…', click: () => openSettingsPanel() },
-    { label: 'Check for Updates…', click: () => checkForUpdates(true) },
+    { label: 'Releases…', click: () => shell.openExternal(RELEASES_URL) },
     { type: 'separator' },
     { label: 'Quit', click: () => quitApp() },
   ]);
@@ -287,14 +310,14 @@ function createWindow() {
       preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true,
       nodeIntegration: false,
-      spellcheck: true,
+      spellcheck: false, // skips Chromium's spellcheck service + dictionary in RAM
     },
   });
 
   mainWindow.on('resize', persistBounds);
   mainWindow.on('move', persistBounds);
 
-  mainWindow.loadFile(path.join(__dirname, 'renderer', 'index.html'));
+  mainWindow.loadURL(RENDERER_URL);
 
   mainWindow.on('close', (e) => {
     if (!mainWindow || mainWindow.isDestroyed() || forceCloseWindows.has(mainWindow)) return;
@@ -345,47 +368,11 @@ function openSettingsPanel() {
   sendMenu('open-settings');
 }
 
-// ---- Update checks ---------------------------------------------------------
-// No code signing/notarization set up, so macOS's Squirrel.Mac can't silently
-// install an update (it hard-requires a signed app). This only checks GitHub
-// Releases for a newer version and points the user at the release page.
+// ---- Releases ---------------------------------------------------------------
+// No in-app updater: electron-updater kept a background check alive for a flow
+// that could never self-install (the app is unsigned). Menu link only.
 
 const RELEASES_URL = 'https://github.com/paramzvik/quicknib/releases/latest';
-autoUpdater.autoDownload = false;
-autoUpdater.autoInstallOnAppQuit = false;
-
-let manualUpdateCheck = false;
-
-function checkForUpdates(manual) {
-  if (!app.isPackaged) {
-    if (manual) dialog.showMessageBox(mainWindow, { message: 'Update checks only run in the packaged app.' });
-    return;
-  }
-  manualUpdateCheck = manual;
-  autoUpdater.checkForUpdates().catch((err) => console.error('checkForUpdates failed', err));
-}
-
-autoUpdater.on('update-available', async (info) => {
-  const { response } = await dialog.showMessageBox(mainWindow, {
-    type: 'info',
-    buttons: ['View Release', 'Later'],
-    defaultId: 0,
-    message: `QuickNib ${info.version} is available (you have ${app.getVersion()}).`,
-    detail: 'Opens the GitHub release page — download and reinstall to update.',
-  });
-  if (response === 0) shell.openExternal(RELEASES_URL);
-});
-
-autoUpdater.on('update-not-available', () => {
-  if (manualUpdateCheck) {
-    dialog.showMessageBox(mainWindow, { message: "You're up to date.", detail: `QuickNib ${app.getVersion()}` });
-  }
-});
-
-autoUpdater.on('error', (err) => {
-  console.error('autoUpdater error', err);
-  if (manualUpdateCheck) dialog.showErrorBox('Update check failed', err.message);
-});
 
 function buildMenu() {
   const isMac = process.platform === 'darwin';
@@ -399,7 +386,7 @@ function buildMenu() {
             { role: 'about' },
             { type: 'separator' },
             { label: 'Settings…', accelerator: 'CmdOrCtrl+,', click: () => openSettingsPanel() },
-            { label: 'Check for Updates…', click: () => checkForUpdates(true) },
+            { label: 'Releases…', click: () => shell.openExternal(RELEASES_URL) },
             { type: 'separator' },
             { role: 'hide' },
             { role: 'hideOthers' },
@@ -985,11 +972,22 @@ app.whenReady().then(async () => {
 
   await ensureScratchFiles(session);
 
-  checkForUpdates(false);
-  setInterval(() => checkForUpdates(false), 4 * 60 * 60 * 1000);
-
   // Custom protocol for Markdown local images. Path must be under an allowed root
   // (directory of an open file) so previews cannot read arbitrary filesystem paths.
+  // Serves the renderer directory (and nothing outside it) to the app:// origin.
+  // fs is asar-aware, so this works identically in dev and in the packaged app.
+  protocol.handle('app', async (request) => {
+    try {
+      const resolved = resolveUnderRoot(RENDERER_ROOT, new URL(request.url).pathname);
+      if (!resolved) return new Response('Forbidden', { status: 403 });
+      const data = await fs.readFile(resolved);
+      return new Response(data, { headers: { 'Content-Type': mimeFor(resolved) } });
+    } catch (err) {
+      console.error('app protocol error:', err);
+      return new Response('Not found', { status: 404 });
+    }
+  });
+
   protocol.handle('notepad', async (request) => {
     try {
       const url = new URL(request.url);
