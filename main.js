@@ -462,7 +462,11 @@ function requestUnlock() {
       lockMessage = res.error;
     }
     sendLockState();
-    if (res.ok) deliverSessionOnce();
+    if (res.ok) {
+      deliverSessionOnce();
+      // The auth dialog took focus and macOS may return it to another app.
+      showWindow();
+    }
     return res.ok;
   })().finally(() => {
     authInFlight = null;
